@@ -19,6 +19,7 @@ root stays the high-level roadmap; these are the detailed designs behind individ
 | 09 | [AWS: region from the key ARN](09-aws-region-from-arn.md) | **Correctness fix** — AWS decrypt ignores the region in the ARN | — |
 | 10 | [CLI contract tests](10-cli-contract-tests.md) | Test hardening — stream split, env/flag resolution, `check`/hook failure paths | — |
 | 11 | [Test-suite hygiene](11-test-suite-hygiene.md) | Test hardening — tests that pass by returning early, leaked flag state | 10 |
+| 12 | [Post-quantum `v3:` format for local keys](12-pq-hybrid-v3-format.md) | **Security feature** — hybrid ML-KEM-768 + X25519 via `crypto/hpke`; `edit` keeps unchanged ciphertext; `check --min-version` | ADR 0002, 07 |
 
 ## Suggested landing order
 
@@ -94,6 +95,7 @@ they are bugs, not features.
 
 - Wire formats (`v1:` NaCl, `v2:` KMS envelope) are frozen. No plan here changes a byte of
   ciphertext or the meaning of an existing marker. Where a plan changes behavior, it says
-  so explicitly under "Compatibility".
+  so explicitly under "Compatibility". Plan 12 *adds* `v3:` alongside them; it changes
+  nothing about `v1:` or `v2:`.
 - Decrypted content goes to **stdout**; everything informational goes to **stderr**.
 - Tests live next to the code (`*_test.go`), per `AGENTS.md`.
