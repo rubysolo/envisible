@@ -6,7 +6,7 @@ Your secrets normally live somewhere your config doesn't: a separate secret stor
 
 Two key-management modes are supported:
 
-- **Local keypair** (default) — a NaCl Box keypair (Curve25519 + XSalsa20-Poly1305) generated with `envisible keygen`. Simple, no network, no cost. The private key must be kept off-repo and provisioned to anything that needs to decrypt — as a file (`envisible.key`) or as material in `ENVISIBLE_KEY`; see [Providing the private key](#providing-the-private-key).
+- **Local keypair** (default) — a post-quantum hybrid keypair (ML-KEM-768 + X25519, via Go's `crypto/hpke`) generated with `envisible keygen`; the older NaCl Box keypair is still available with `keygen --format v1`. See [Local key formats](#local-key-formats). Simple, no network, no cost. The private key must be kept off-repo and provisioned to anything that needs to decrypt — as a file (`envisible.key`) or as material in `ENVISIBLE_KEY`; see [Providing the private key](#providing-the-private-key).
 - **Cloud KMS** — an asymmetric RSA-OAEP-SHA-256 key in **Google Cloud KMS**, **AWS KMS**, or **Azure Key Vault**. The private half never leaves the cloud; only the public key is downloaded into `envisible.pub`. Decryption authenticates via the cloud SDK's default credential chain (gcloud auth / IAM role / Managed Identity / etc.). See [Cloud KMS-backed keys](#cloud-kms-backed-keys) below.
 
 ## Installation
@@ -43,7 +43,7 @@ Plenty of good tools encrypt secrets for version control. Envisible's particular
 
 | Tool | Granularity | Works in | Keys | Diff stays readable? |
 | --- | --- | --- | --- | --- |
-| **Envisible** | Per-value `ENC[...]`, including partial substrings | any text file (YAML/JSON/TOML/.env/INI/…) | local NaCl keypair, or GCP/AWS/Azure KMS (private key stays in the cloud) | Yes — only the marked value is ciphertext |
+| **Envisible** | Per-value `ENC[...]`, including partial substrings | any text file (YAML/JSON/TOML/.env/INI/…) | local keypair (post-quantum hybrid by default), or GCP/AWS/Azure KMS (private key stays in the cloud) | Yes — only the marked value is ciphertext |
 | [SOPS](https://github.com/getsops/sops) | Per-value (whole file, or keys matching `encrypted_regex`) | structured formats; adds a `sops` metadata block | age, PGP, AWS/GCP/Azure KMS, HashiCorp Vault | Mostly — values encrypt, plus an appended MAC block |
 | [git-crypt](https://github.com/AGWA/git-crypt) | Whole file | any file (via `.gitattributes`) | GPG or a symmetric key | No — the file is an opaque blob in git |
 | [dotenvx](https://github.com/dotenvx/dotenvx) | Per-value | `.env` files | ECIES keypair (private key in `.env.keys`) | Yes, within `.env` |
@@ -72,6 +72,8 @@ envisible keygen
 
 `keygen` refuses to run if either key file already exists, because a new keypair cannot decrypt anything encrypted with the old one. To replace a keypair on purpose, decrypt your files first, then run `envisible keygen --force` and encrypt them again.
 
+`keygen` writes a post-quantum **v3** keypair. If anyone who has to read the project is still on a release from before v3, use `envisible keygen --format v1` for now; see [Local key formats](#local-key-formats).
+
 ### 2. Add Secrets
 Edit your configuration file and wrap sensitive values in `ENC[...]`.
 
@@ -93,8 +95,10 @@ Your file now looks like:
 ```yaml
 database:
   host: localhost
-  password: ENC[v1:hk9RWQA3BRsmYT4FY...]
+  password: ENC[v3:OlImo7fwtBZ6wi3WU...]
 ```
+
+A v3 marker is about 1.5 KB of base64 however short the secret is: every value carries its own post-quantum key material, so it can be decrypted on its own and written with only the public key.
 
 ### 4. Run with Secrets
 Use the `run` command to execute your application. Envisible will decrypt the secrets and inject them into the environment variables.
@@ -159,7 +163,7 @@ envisible check config.yaml
 
 ### Providing the private key
 
-Decryption (`decrypt`, `run`, `edit`, `check --verify`) needs the local private key. It can be supplied as a **path** or as **material** — the base64 string `keygen` writes, with surrounding whitespace ignored:
+Decryption (`decrypt`, `run`, `edit`, `check --verify`) needs the local private key. It can be supplied as a **path** or as **material** — the text `keygen` writes, with surrounding whitespace ignored:
 
 | Source | Kind | Example |
 | --- | --- | --- |
@@ -181,6 +185,12 @@ When the key is read from a **file** whose mode is group- or world-readable, env
 
 ```
 private key envisible.key is mode 0644 (readable beyond its owner); consider `chmod 600 envisible.key`
+```
+
+A key file, or `ENVISIBLE_KEY`, holds **one key per line**, and each line says which format it is: a `v3:` prefix for a v3 key, a bare base64 line for a v1 key (every key file written before v3). Holding both lets a project decrypt its old v1 markers while it rotates those secrets one at a time; the order of the lines doesn't matter. At most one key per format is allowed. Errors name the line and the format, never the key:
+
+```
+failed to decode private key from ENVISIBLE_KEY: line 2: a second v1 key (only one key per format version is supported)
 ```
 
 To capture a fresh key into a store with no disk round-trip:
@@ -280,7 +290,7 @@ The value goes straight to the encryptor, so it never passes through the plainte
 
 ### `set` is not a sync primitive
 
-Encryption is randomized: a fresh ephemeral keypair and nonce per value in v1, a fresh data key and nonce in v2. **Re-encrypting an unchanged value always produces different ciphertext**, so re-running `set` always produces a diff even when nothing changed.
+Encryption is randomized: a fresh ephemeral keypair and nonce per value in v1, a fresh data key and nonce in v2, a fresh KEM encapsulation per value in v3. **Re-encrypting an unchanged value always produces different ciphertext**, so re-running `set` always produces a diff even when nothing changed.
 
 That matters more than it sounds. A noisy diff is a security regression in a tool whose central claim is that secret changes show up in code review. So, deliberately:
 
@@ -294,6 +304,36 @@ Use `set` to **add** a key and to **rotate** a key. A periodic "push everything"
 ### Two sources of truth
 
 Once a credential lives both in an external store and in a committed envisible file, **rotation has to touch both**, and nothing detects the drift for you. Drift detection needs decrypt capability, which the developer machine deliberately may not have. The realistic place for that check is CI: a job that does hold decrypt permission runs `envisible check --verify` and, if the project wants it, compares against whatever the canonical source is.
+
+## Local key formats
+
+| | v3 (default) | v1 |
+|---|---|---|
+| Key exchange | ML-KEM-768 + X25519 hybrid (X-Wing) | X25519 |
+| Breakable by a large quantum computer? | No | Yes |
+| Payload | ChaCha20-Poly1305 | XSalsa20-Poly1305 |
+| `envisible.pub` | JSON descriptor, ~1.7 KB | 44 characters of base64 |
+| Private key line | `v3:` + 44 characters | 44 characters |
+| Marker size for a short secret | ~1.5 KB | ~100 characters |
+| Readable by releases before v3 | No — they fail loudly | Yes |
+
+v3 is [HPKE](https://www.rfc-editor.org/rfc/rfc9180.html) with one fixed suite, all from Go's standard library — envisible implements no cryptographic combiner of its own:
+
+```
+ENC[v3:base64( enc || hpke.Seal(pub, plaintext) )]
+  KEM   ML-KEM-768 + X25519 (X-Wing, HPKE KEM 0x647a)   enc = 1,120 bytes
+  KDF   HKDF-SHA256
+  AEAD  ChaCha20-Poly1305                               tag = 16 bytes
+  info  "envisible v3"
+```
+
+The suite is pinned by the version prefix: a different suite would be `v4:`, never a parameter of `v3:`. The hybrid stays as strong as X25519 even if ML-KEM turns out to have a flaw.
+
+**Why the markers are long.** Each value gets its own encapsulation, the same structure as v1 (a 32-byte ephemeral key per marker) with heavier key material. The alternative, one encapsulation per file, would make markers short but would mean adding a value needs the *private* key — losing [`set`](#setting-a-value-without-writing-plaintext) with `envisible.pub` alone. Some tools assume short lines in `.env` files; if one of yours chokes on a 1.5 KB value, please open an issue.
+
+**Older releases.** A release from before v3 rejects a v3 `envisible.pub` (`unsupported public key file version 3`) and a `v3:` key line (a key-decode error), and its `check` reports a `v3:` marker as malformed. But there is one case it gets **silently wrong**: on a machine with only a v1 key and no `envisible.pub`, an old `decrypt` leaves a `v3:` marker as it is, and an old `run` hands the raw ciphertext to the app as the variable's value. So **upgrade everything that reads the project — CI, deploy images, teammates — before the first v3 value is written.** Current releases refuse that case instead; see [Markers no loaded key can open](#markers-no-loaded-key-can-open).
+
+**Existing v1 projects** keep writing v1: the format follows `envisible.pub`. Moving to v3 is done by rotating secrets, not by converting files — see [Re-encrypting does not rotate a secret](#re-encrypting-does-not-rotate-a-secret).
 
 ## Cloud KMS-backed keys
 
@@ -408,14 +448,14 @@ Both of these are **key hygiene**: they're the right move when the old key is fi
 
 ### Notes & caveats
 
-- **`envisible.pub` is required at decrypt time in v2 mode.** It carries the KMS resource pointer. With a local NaCl key, decrypt only needs `envisible.key` and `envisible.pub` is optional at runtime — that property changes when you switch to KMS. Commit `envisible.pub`.
-- **Mixed v1/v2 files work during transition.** If a project has both `envisible.pub` pointing at a KMS key (v2) and a leftover `envisible.key` (v1 NaCl), envisible builds a composite decryptor that opens both marker versions. New encrypts go to whichever format `envisible.pub` describes.
+- **`envisible.pub` is required at decrypt time in v2 mode.** It carries the KMS resource pointer. With a local key (v1 or v3), decrypt only needs `envisible.key` and `envisible.pub` is optional at runtime — that property changes when you switch to KMS. Commit `envisible.pub`.
+- **Mixed files work during transition.** If a project has both `envisible.pub` pointing at a KMS key (v2) and a leftover `envisible.key` (v1 and/or v3 lines), envisible builds a composite decryptor that opens every marker version it has a key for. New encrypts go to whichever format `envisible.pub` describes.
 - **`envisible run` introduces a boot-time network dependency.** Each unique wrapped data key in the file costs one KMS `Decrypt` call. With dozens of secrets the SDK parallelizes these into a single round-trip's wall-time, but the dependency is real — provision IAM/credentials accordingly.
 - **Authenticated but not bound.** RSA-OAEP authenticates the data key under the KMS public key; NaCl secretbox authenticates the payload under the data key. The pairing between them isn't authenticated as a unit, so an attacker who can write to the file could swap whole envelopes between values and cause a downstream secretbox decrypt to fail. File integrity is git's job in this threat model; this is worth knowing but not a known attack path against a well-managed repo.
 
 ## Re-encrypting does not rotate a secret
 
-There is no `migrate` command, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break. Here's why re-encrypting doesn't do what you want.
+There is no `migrate` command, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break, and `v3:` doesn't. Here's why re-encrypting doesn't do what you want.
 
 Envisible ciphertext is made to be committed. Once a value has been pushed, its ciphertext is in every clone, fork, CI cache and backup of the repo, and re-encrypting the file doesn't touch any of those copies. Anyone worried about the old encryption being broken later can simply keep the old ciphertext. That's "harvest now, decrypt later." **Re-encrypting changes who can read the file from now on. It never changes who can read what was already published.**
 
@@ -468,7 +508,7 @@ This installs a `.git/hooks/pre-commit` script that runs `envisible check` on st
 ## How it Works
 
 - **Markers**: `ENC[content]`, anywhere in any text file — a whole value, or a substring of one.
-- **Encryption**: replaces `ENC[content]` with `ENC[v1:base64_ciphertext]` (or `v2:` in Cloud KMS mode). Markers that already carry a `vN:` prefix are left alone, so `encrypt` is idempotent.
+- **Encryption**: replaces `ENC[content]` with `ENC[v3:base64_ciphertext]` (or `v1:` with a v1 keypair, `v2:` in Cloud KMS mode). Markers that already carry a `vN:` prefix are left alone, so `encrypt` is idempotent.
 - **Keys**:
   - **Public Key**: used for encryption. Can be shared and committed.
   - **Private Key**: used for decryption. Must be protected — see [Providing the private key](#providing-the-private-key).
@@ -478,7 +518,7 @@ This installs a `.git/hooks/pre-commit` script that runs `envisible check` on st
 
 One scanner parses markers for every command, so `check` predicts exactly what `encrypt` will do. It reads a marker in one of two modes, chosen by what follows `ENC[`.
 
-**Ciphertext mode** — the body begins with a version prefix (`v1:`, `v2:`). The body runs to the first `]` and **may never cross a newline**: a versioned inner is a prefix plus standard base64, an alphabet that contains no `[`, `]`, `\` or newline. A ciphertext marker with no `]` before the end of its line is reported as malformed rather than ignored.
+**Ciphertext mode** — the body begins with a version prefix (`v1:`, `v2:`, `v3:`). The body runs to the first `]` and **may never cross a newline**: a versioned inner is a prefix plus standard base64, an alphabet that contains no `[`, `]`, `\` or newline. A ciphertext marker with no `]` before the end of its line is reported as malformed rather than ignored.
 
 **Plaintext mode** — anything else. The body runs to the `]` that closes it, **tracking bracket depth**, so balanced brackets need no escaping at all:
 
@@ -527,6 +567,21 @@ config.yaml:1:3: unterminated ENC[ marker (add the closing ']', or escape a lite
 ```
 
 Defects inside comments are ignored: `# TODO: wrap this in ENC[` is prose, not a broken marker.
+
+#### Markers no loaded key can open
+
+A well-formed ciphertext marker whose version no loaded key handles — a `v3:` marker on a machine that only has the v1 key, say, or a `v2:` marker with no KMS descriptor — is not a typo but a missing key, and it's handled differently:
+
+| Command | On a marker no loaded key can open |
+| --- | --- |
+| `run` | **error** before starting the child: the value would otherwise reach the app as raw ciphertext |
+| `decrypt` | **warn** on stderr and leave the marker as it is (silent under `--textconv`, which runs on every `git diff`) |
+| `check --verify` | **error**, as for any value that fails to decrypt |
+| `edit` | keeps the marker's ciphertext unchanged |
+
+```
+.env:2:5: v3 marker: no v3 key is loaded (loaded: v1). Add the missing key line to envisible.key or ENVISIBLE_KEY
+```
 
 #### Known limitation: an unbalanced `]` in a hand-written marker
 
