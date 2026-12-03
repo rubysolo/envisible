@@ -203,6 +203,12 @@ func ParsePrivateKeys(text string) (PrivateKeys, error) {
 			continue
 		}
 		n := i + 1
+		// Base64 has no ':', so a line with more colons than its own prefix
+		// is two keys run together: typically `cat old.key new.key` where
+		// the first file had no trailing newline.
+		if colons, allowed := strings.Count(line, ":"), boolToInt(keyVersionPrefix.MatchString(line)); colons > allowed {
+			return PrivateKeys{}, fmt.Errorf("line %d holds more than one key; put each key on its own line", n)
+		}
 		switch {
 		case strings.HasPrefix(line, V3KeyPrefix):
 			if keys.V3 != nil {
@@ -234,4 +240,11 @@ func ParsePrivateKeys(text string) (PrivateKeys, error) {
 		return PrivateKeys{}, errors.New("no key found")
 	}
 	return keys, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

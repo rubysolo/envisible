@@ -263,6 +263,60 @@ func (d *EnvelopeDecryptor) unwrapCached(ctx context.Context, wrapped []byte) ([
 	return dk, nil
 }
 
+// MarkerVersion returns the version prefix of a ciphertext marker's inner
+// text, without the colon ("v3" for "v3:..."), or "" if it has none.
+func MarkerVersion(inner string) string {
+	if !versionPrefix.MatchString(inner) {
+		return ""
+	}
+	return inner[:strings.Index(inner, ":")]
+}
+
+// versionHandler is implemented by the decryptors in this package. Every one
+// of them chooses markers by version prefix alone, so it can say which
+// versions it opens without decrypting anything — and, for v2, without a KMS
+// call.
+type versionHandler interface {
+	HandlesVersion(version string) bool
+}
+
+// Handles reports whether dec can open markers of the given version (for
+// example "v3"). A Decryptor from outside this package that doesn't say is
+// assumed to handle everything, which is what it did before this existed.
+func Handles(dec Decryptor, version string) bool {
+	if h, ok := dec.(versionHandler); ok {
+		return h.HandlesVersion(version)
+	}
+	return true
+}
+
+func (NaclDecryptor) HandlesVersion(v string) bool      { return v == "v1" }
+func (*EnvelopeDecryptor) HandlesVersion(v string) bool { return v == "v2" }
+func (HPKEDecryptor) HandlesVersion(v string) bool      { return v == "v3" }
+
+func (c CompositeDecryptor) HandlesVersion(v string) bool {
+	for _, d := range c.Decryptors {
+		if Handles(d, v) {
+			return true
+		}
+	}
+	return false
+}
+
+// Unopenable returns the effective ciphertext markers in content whose version
+// dec cannot open. Read paths would otherwise pass such a marker through
+// as-is, and `run` would hand the ciphertext to the child as its value.
+func Unopenable(content []byte, dec Decryptor) []Marker {
+	markers, _ := Scan(content)
+	var out []Marker
+	for _, m := range markers {
+		if m.Encrypted && !Handles(dec, MarkerVersion(m.Raw)) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 // CompositeDecryptor tries each decryptor in order; ErrSkip falls through.
 // The first non-skip result (success or hard error) is returned. This is how
 // mixed v1/v2 files are supported — pass a NaclDecryptor and an EnvelopeDecryptor.

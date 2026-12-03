@@ -93,7 +93,7 @@ var keygenCmd = &cobra.Command{
 		}
 
 		// Always 0600, even over an existing key file with looser permissions.
-		privFile, err := stageFile(privKeyPath, []byte(privText), 0600, false)
+		privFile, err := stageFile(privKeyPath, []byte(privText+"\n"), 0600, false)
 		if err != nil {
 			pubFile.discard()
 			return err

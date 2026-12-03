@@ -173,3 +173,54 @@ func TestKMSRotateRefusesALocalV3Key(t *testing.T) {
 		t.Errorf("err = %v, want the local-v3 refusal", err)
 	}
 }
+
+// A well-formed marker that no loaded key can open must never reach the child
+// as its value: `run` refuses before starting it, naming the marker and what
+// is missing.
+func TestRunRefusesAMarkerNoLoadedKeyCanOpen(t *testing.T) {
+	v1line, _ := v1Andv3Project(t)
+	if err := os.WriteFile("envisible.key", []byte(v1line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename("envisible.pub", "v3.pub"); err != nil {
+		t.Fatal(err)
+	}
+	stdout, _, err := runRoot(t, "run", "--", "sh", "-c", "echo started NEW=$NEW")
+	if err == nil {
+		t.Fatalf("run started the child with an undecryptable value: %q", stdout)
+	}
+	if strings.Contains(stdout, "started") {
+		t.Errorf("the child ran: %q", stdout)
+	}
+	for _, want := range []string{".env:2:", "v3 marker", "no v3 key"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not mention %q", err, want)
+		}
+	}
+}
+
+// decrypt is for looking at a file, so it carries on: the marker stays as it
+// is and stderr says why.
+func TestDecryptWarnsAboutAMarkerNoLoadedKeyCanOpen(t *testing.T) {
+	v1line, _ := v1Andv3Project(t)
+	if err := os.WriteFile("envisible.key", []byte(v1line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runRoot(t, "decrypt", "--strip", ".env")
+	if err != nil {
+		t.Fatalf("decrypt: %v", err)
+	}
+	if !strings.HasPrefix(stdout, "OLD=from-v1\nNEW=ENC[v3:") {
+		t.Errorf("stdout = %.60q", stdout)
+	}
+	if !strings.Contains(stderr, ".env:2:5: v3 marker left encrypted: no v3 key is loaded") {
+		t.Errorf("stderr = %q, want a warning naming the marker", stderr)
+	}
+
+	// git's textconv runs on every diff; it stays quiet, as it already does
+	// when there is no key at all.
+	_, stderr, err = runRoot(t, "decrypt", "--textconv", ".env")
+	if err != nil || stderr != "" {
+		t.Errorf("textconv: err=%v stderr=%q, want silence", err, stderr)
+	}
+}

@@ -215,17 +215,22 @@ func TestParsePrivateKeys(t *testing.T) {
 
 	secret := v1line[:10]
 	for name, text := range map[string]string{
-		"empty":           "  \n\n",
-		"two v1 keys":     v1line + "\n" + v1line,
-		"two v3 keys":     v3line + "\n" + v3line,
-		"unknown version": "v9:" + v1line,
-		"bad v1 base64":   secret + "!!!",
-		"short v3 seed":   "v3:" + EncodeKey([32]byte{})[:40],
+		"empty":                   "  \n\n",
+		"two v1 keys":             v1line + "\n" + v1line,
+		"two v3 keys":             v3line + "\n" + v3line,
+		"unknown version":         "v9:" + v1line,
+		"bad v1 base64":           secret + "!!!",
+		"short v3 seed":           "v3:" + EncodeKey([32]byte{})[:40],
+		"v1 then v3 run together": v1line + v3line,
+		"v3 then v3 run together": v3line + v3line,
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := ParsePrivateKeys(text)
 			if err == nil {
 				t.Fatal("accepted")
+			}
+			if strings.Contains(name, "run together") && !strings.Contains(err.Error(), "more than one key") {
+				t.Errorf("error %q should say the line holds more than one key", err)
 			}
 			if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), v3line[3:13]) {
 				t.Errorf("error leaks key material: %v", err)

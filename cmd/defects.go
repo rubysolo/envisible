@@ -96,3 +96,30 @@ func warnAmbiguousMarkers(file string, content []byte) {
 		warnAmbiguousMarker(file, content, m)
 	}
 }
+
+// unopenableMarkers describes every ciphertext marker in content that dec has
+// no key for, one "file:line:col: vN marker..." string each, with suffix
+// appended.
+func unopenableMarkers(file string, content []byte, dec processor.Decryptor, suffix string) []string {
+	var out []string
+	for _, m := range processor.Unopenable(content, dec) {
+		line, col := processor.LineCol(content, m.Start)
+		v := processor.MarkerVersion(m.Raw)
+		out = append(out, fmt.Sprintf("%s:%d:%d: %s marker%s: no %s key is loaded", file, line, col, v, suffix, v))
+	}
+	return out
+}
+
+// loadedKeyVersions lists the marker versions dec can open, for error hints.
+func loadedKeyVersions(dec processor.Decryptor) string {
+	var have []string
+	for _, v := range []string{"v1", "v2", "v3"} {
+		if processor.Handles(dec, v) {
+			have = append(have, v)
+		}
+	}
+	if len(have) == 0 {
+		return "none"
+	}
+	return strings.Join(have, ", ")
+}
