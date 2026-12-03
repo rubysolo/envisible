@@ -42,7 +42,7 @@ var editCmd = &cobra.Command{
 			content = []byte{}
 		}
 
-		decrypted, defects, err := processor.DecryptContentWithDefects(cmd.Context(), content, dec, true)
+		decrypted, originals, defects, err := processor.DecryptForEdit(cmd.Context(), content, dec)
 		if err != nil {
 			return fmt.Errorf("failed to decrypt content: %w", err)
 		}
@@ -85,7 +85,8 @@ var editCmd = &cobra.Command{
 			return fmt.Errorf("failed to read edited content: %w", err)
 		}
 
-		encrypted, defects, err := processor.EncryptContentWithDefects(editedContent, enc)
+		// Unchanged values keep their ciphertext; see EncryptAfterEdit.
+		encrypted, defects, err := processor.EncryptAfterEdit(editedContent, enc, originals)
 		if err != nil {
 			return fmt.Errorf("failed to encrypt content: %w", err)
 		}

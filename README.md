@@ -148,7 +148,7 @@ To edit secrets without manually decrypting and re-encrypting:
 ```bash
 envisible edit config.yaml
 ```
-This opens the decrypted file in your `$EDITOR`. When you save and quit, it automatically re-encrypts the file.
+This opens the decrypted file in your `$EDITOR`. When you save and quit, it encrypts the values you added or changed. Values you didn't change keep their exact ciphertext, so the diff shows only the secrets you touched, and an unchanged value is never re-encrypted into a newer format (see [Re-encrypting does not rotate a secret](#re-encrypting-does-not-rotate-a-secret)).
 
 ### 6. CI/CD Checks
 Ensure no unencrypted secrets are committed:
