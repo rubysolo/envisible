@@ -217,7 +217,8 @@ envisible check --min-version v3 .env config.yaml
 
 ## Implementation
 
-1. **`edit` preserves unchanged ciphertext.** Separate PR. Test-first: edit one value in a
+1. **`edit` preserves unchanged ciphertext.** *Done:* `processor.DecryptForEdit` /
+   `EncryptAfterEdit`. Separate PR. Test-first: edit one value in a
    three-value file and assert the other two markers are byte-identical afterwards. That
    test fails on today's code.
 2. **Toolchain:** `go 1.26.0` in `go.mod`.

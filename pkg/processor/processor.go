@@ -262,6 +262,39 @@ func EncryptContent(content []byte, enc Encryptor) ([]byte, error) {
 // defect list into a hard error rather than writing a file whose markers do not
 // mean what they look like.
 func EncryptContentWithDefects(content []byte, enc Encryptor) ([]byte, []Defect, error) {
+	return encryptContent(content, enc, nil)
+}
+
+// Originals maps a plaintext that DecryptForEdit opened to the ciphertext
+// (a marker's inner "vN:..." string) it was opened from.
+type Originals map[string]string
+
+// DecryptForEdit is the first half of an `edit` round trip: it decrypts with
+// markers kept, exactly as DecryptContentWithDefects(..., true) does, and also
+// records which ciphertext each plaintext came from. Pass the Originals to
+// EncryptAfterEdit so values the user did not change keep their ciphertext.
+func DecryptForEdit(ctx context.Context, content []byte, dec Decryptor) ([]byte, Originals, []Defect, error) {
+	originals := Originals{}
+	out, defects, err := decryptContent(ctx, content, dec, true, originals)
+	return out, originals, defects, err
+}
+
+// EncryptAfterEdit is the second half of an `edit` round trip. A plaintext
+// marker whose value is byte-identical to one DecryptForEdit opened is written
+// back with that original ciphertext; only new or changed values are
+// encrypted, in whatever format enc writes.
+//
+// Re-encrypting unchanged values would make every edit look like it changed
+// every secret, and once a newer format exists it would silently convert the
+// whole file to it — the migration ADR 0002 rules out. Matching is by value,
+// not position, because an edit can move lines; two markers sharing a value
+// may end up sharing a ciphertext, which reveals nothing the plaintext file
+// did not.
+func EncryptAfterEdit(content []byte, enc Encryptor, originals Originals) ([]byte, []Defect, error) {
+	return encryptContent(content, enc, originals)
+}
+
+func encryptContent(content []byte, enc Encryptor, originals Originals) ([]byte, []Defect, error) {
 	markers, defects := Scan(content)
 
 	var (
@@ -274,10 +307,14 @@ func EncryptContentWithDefects(content []byte, enc Encryptor) ([]byte, []Defect,
 		if m.Encrypted {
 			continue
 		}
-		inner, err := enc.EncryptValue([]byte(m.Value))
-		if err != nil {
-			lastErr = err
-			continue
+		inner, kept := originals[m.Value]
+		if !kept {
+			var err error
+			inner, err = enc.EncryptValue([]byte(m.Value))
+			if err != nil {
+				lastErr = err
+				continue
+			}
 		}
 		out.Write(content[cursor:m.Start])
 		out.WriteString(wrapMarker(inner))
@@ -305,6 +342,13 @@ func DecryptContent(ctx context.Context, content []byte, dec Decryptor, keepMark
 // found outside comments. Read paths (`decrypt`, `run`) warn on them and carry
 // on: a stray ENC[ in a config file must not take down a deploy.
 func DecryptContentWithDefects(ctx context.Context, content []byte, dec Decryptor, keepMarkers bool) ([]byte, []Defect, error) {
+	return decryptContent(ctx, content, dec, keepMarkers, nil)
+}
+
+// decryptContent records each opened marker's ciphertext in originals when it
+// is non-nil. The first ciphertext seen for a plaintext wins; any of them
+// decrypts to the same value.
+func decryptContent(ctx context.Context, content []byte, dec Decryptor, keepMarkers bool, originals Originals) ([]byte, []Defect, error) {
 	markers, defects := Scan(content)
 
 	var (
@@ -326,6 +370,11 @@ func DecryptContentWithDefects(ctx context.Context, content []byte, dec Decrypto
 			continue
 		}
 		replacement := string(plaintext)
+		if originals != nil {
+			if _, seen := originals[replacement]; !seen {
+				originals[replacement] = m.Raw
+			}
+		}
 		if keepMarkers {
 			replacement = wrapMarker(escapeMarkerValue(replacement))
 		}

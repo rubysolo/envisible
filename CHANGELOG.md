@@ -21,6 +21,13 @@ decrypts with every later one.
   history, so a leaked key or a weakened algorithm means rotating the secrets themselves. A new
   README section and ADR 0002 explain why envisible deliberately has no `migrate` command.
 
+### Fixed
+
+- **`edit` no longer re-encrypts values you didn't change.** Every edit used to rewrite every
+  ciphertext in the file, so the diff showed every secret as changed. Unchanged values now keep
+  their exact ciphertext, and only added or changed values are encrypted. This also keeps a
+  future key format from silently converting whole files on edit (plan 12, step 1).
+
 ## [0.0.8] - 2026-10-03
 
 ### Added
