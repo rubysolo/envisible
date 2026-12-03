@@ -14,6 +14,13 @@ decrypts with every later one.
 
 ## [Unreleased]
 
+### Changed
+
+- **`kms rotate` help and the README now say what rotation is for.** Re-wrapping under a new
+  key retires a key that is still trustworthy. It does not protect ciphertext already in git
+  history, so a leaked key or a weakened algorithm means rotating the secrets themselves. A new
+  README section and ADR 0002 explain why envisible deliberately has no `migrate` command.
+
 ## [0.0.8] - 2026-10-03
 
 ### Added

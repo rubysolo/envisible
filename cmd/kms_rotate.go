@@ -28,6 +28,11 @@ resource. Files with no v2 markers are left untouched.
 Rotation is same-provider only. Cross-provider migration (e.g. GCP -> AWS)
 should be done via decrypt + re-encrypt.
 
+This is key hygiene, for retiring a key that is still trustworthy. It is NOT a
+response to a leaked key or a weakened algorithm: the old ciphertext stays in
+git history, so every secret it protected must be rotated instead (see
+docs/adr/0002-no-format-migration-command.md).
+
 Examples:
   envisible kms rotate --to projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/2
   envisible kms rotate --to arn:aws:kms:us-east-1:.../key/<new-uuid> .env config.yaml`,

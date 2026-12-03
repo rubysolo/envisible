@@ -404,12 +404,40 @@ envisible kms rotate --to projects/.../cryptoKeyVersions/2 config.yaml .env
 
 Rotation is same-provider only. For cross-provider migration (e.g. GCP → AWS), decrypt with the old key, then `kms init` against the new provider and re-encrypt.
 
+Both of these are **key hygiene**: they're the right move when the old key is fine and you're retiring it. They are *not* a response to a leaked key or a weakened algorithm. The old ciphertext is still in git history, so after a compromise every secret it protected has to be rotated. See [Re-encrypting does not rotate a secret](#re-encrypting-does-not-rotate-a-secret).
+
 ### Notes & caveats
 
 - **`envisible.pub` is required at decrypt time in v2 mode.** It carries the KMS resource pointer. With a local NaCl key, decrypt only needs `envisible.key` and `envisible.pub` is optional at runtime — that property changes when you switch to KMS. Commit `envisible.pub`.
 - **Mixed v1/v2 files work during transition.** If a project has both `envisible.pub` pointing at a KMS key (v2) and a leftover `envisible.key` (v1 NaCl), envisible builds a composite decryptor that opens both marker versions. New encrypts go to whichever format `envisible.pub` describes.
 - **`envisible run` introduces a boot-time network dependency.** Each unique wrapped data key in the file costs one KMS `Decrypt` call. With dozens of secrets the SDK parallelizes these into a single round-trip's wall-time, but the dependency is real — provision IAM/credentials accordingly.
 - **Authenticated but not bound.** RSA-OAEP authenticates the data key under the KMS public key; NaCl secretbox authenticates the payload under the data key. The pairing between them isn't authenticated as a unit, so an attacker who can write to the file could swap whole envelopes between values and cause a downstream secretbox decrypt to fail. File integrity is git's job in this threat model; this is worth knowing but not a known attack path against a well-managed repo.
+
+## Re-encrypting does not rotate a secret
+
+There is no `migrate` command, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break. Here's why re-encrypting doesn't do what you want.
+
+Envisible ciphertext is made to be committed. Once a value has been pushed, its ciphertext is in every clone, fork, CI cache and backup of the repo, and re-encrypting the file doesn't touch any of those copies. Anyone worried about the old encryption being broken later can simply keep the old ciphertext. That's "harvest now, decrypt later." **Re-encrypting changes who can read the file from now on. It never changes who can read what was already published.**
+
+So if the reason is a weakness in the old crypto, or a leaked private key, the only real fix is a **new secret value**:
+
+```bash
+# 1. Issue a new credential at its source (provider console, secret store, ...)
+# 2. Write it. set encrypts with whatever envisible.pub currently describes.
+secret-store get api-token | envisible set .env API_TOKEN -
+# 3. Revoke the old credential at its source.
+```
+
+Step 3 is the one that protects you. Once the old value is revoked, the old ciphertext decrypts to something useless.
+
+What this means in practice:
+
+- **Don't `decrypt -i` then `encrypt -i` to "upgrade" a file.** It works mechanically, and envisible can't tell that the values didn't change. You end up with a big diff that looks like a security fix and changes nothing that matters.
+- **"Our repo is private" doesn't change the answer.** Everyone who ever had read access, every old clone and every CI cache already holds the old ciphertext.
+- **Mixed formats in one file are fine.** Rotate secrets on their normal schedule, or fastest-first by sensitivity. Old and new markers decrypt side by side.
+- **Retiring an old key comes last.** You can destroy an old `envisible.key` or KMS key version once nothing live still needs it, which is after the secrets it protected have been rotated.
+
+`kms rotate` is not an exception. It's for retiring a key that's still trustworthy, not for recovering from one that isn't. The full reasoning, and the alternatives that were rejected, are in [ADR 0002](docs/adr/0002-no-format-migration-command.md).
 
 ## Git Integration
 
