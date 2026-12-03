@@ -67,6 +67,8 @@ If they're unsure, recommend local for now — migration to KMS later is mechani
 envisible keygen           # writes envisible.pub and envisible.key
 ```
 
+If `keygen` refuses because `envisible.pub` or `envisible.key` already exists, **stop and ask the user**. The project already has a keypair (or a KMS public key), and existing secrets depend on it. Do not pass `--force` on your own: it replaces the keypair, and anything encrypted with the old one becomes undecryptable.
+
 Then:
 
 1. **Add `envisible.key` to `.gitignore`** if not already covered. If `*.key` is already ignored, you're good — but verify with `git check-ignore -v envisible.key`.
@@ -187,34 +189,34 @@ one that runs `envisible check` against all candidate files.
 This is project-specific. Common patterns:
 
 ### Env-style files (`.env`)
-For apps that read env vars at startup, prefix the plaintext launch command with `envisible run -e <envfile> --`:
+For apps that read env vars at startup, prefix the plaintext launch command with `envisible run -f <envfile> --`:
 
 ```bash
 # before
 node server.js
 # after
-envisible run -e .env -- node server.js
+envisible run -f .env -- node server.js
 ```
 
 In `package.json`:
 ```json
 {
   "scripts": {
-    "start": "envisible run -e .env -- node server.js",
-    "dev": "envisible run -e .env.development -- nodemon server.js"
+    "start": "envisible run -f .env -- node server.js",
+    "dev": "envisible run -f .env.development -- nodemon server.js"
   }
 }
 ```
 
 In `Procfile`:
 ```
-web: envisible run -e .env -- gunicorn app:app
+web: envisible run -f .env -- gunicorn app:app
 ```
 
 In a `Makefile`:
 ```makefile
 run:
-	envisible run -e .env -- ./bin/myapp
+	envisible run -f .env -- ./bin/myapp
 ```
 
 In `docker-compose.yml`, mount the key and prefix the command:
@@ -226,7 +228,7 @@ services:
       - ./envisible.key:/app/envisible.key:ro
       - ./envisible.pub:/app/envisible.pub:ro
       - ./.env:/app/.env:ro
-    command: envisible run -e .env -- ./myapp
+    command: envisible run -f .env -- ./myapp
 ```
 
 ### Config files (yaml / json / toml)
@@ -243,7 +245,8 @@ Envisible writes decrypted content to stdout and all informational banners (`ℹ
 
 ### Dockerfile
 Don't bake `envisible.key` into the image layers. Either:
-- Mount it at runtime (Compose / Kubernetes secret / ECS task secret).
+- Inject it at runtime as `ENVISIBLE_KEY` from the platform's secret store (Kubernetes secret → env, ECS task secret, Compose `environment:`), so no key file exists in the container.
+- Or mount it as a file at runtime (Compose / Kubernetes secret volume). Use this on binaries older than `ENVISIBLE_KEY` support.
 - For KMS mode, give the container an IAM role / workload identity — no key file needed.
 
 ---
@@ -273,15 +276,25 @@ After this, `git diff` shows decrypted changes locally (only for people with the
 In CI, the agent typically needs to **decrypt at runtime** (for tests / deploys) but not encrypt. Two patterns:
 
 ### Local-keypair CI
-Store `envisible.key` as a CI secret. Example for GitHub Actions:
+Store the contents of `envisible.key` (the single base64 line `keygen` writes) as a CI secret, and hand it to envisible as the `ENVISIBLE_KEY` env var. The key goes straight from the secret store into the process and never touches the runner's disk. Example for GitHub Actions:
 ```yaml
-- name: Restore envisible key
-  run: echo "${{ secrets.ENVISIBLE_KEY }}" > envisible.key && chmod 600 envisible.key
 - name: Run tests
-  run: envisible run -e .env.test -- npm test
+  env:
+    ENVISIBLE_KEY: ${{ secrets.ENVISIBLE_KEY }}
+  run: envisible run -f .env.test -- npm test
 ```
 
-Set the secret to the base64-encoded contents or the raw key — match what your runner can store. Avoid printing the key.
+Scope `ENVISIBLE_KEY` to the steps that decrypt, not the whole job. Don't `echo` it. envisible never includes the value in errors, but a shell `set -x` will print it.
+
+`ENVISIBLE_KEY` holds the key itself. `ENVISIBLE_KEY_PATH` holds a *path* to a key file. Don't mix them up. An explicitly passed `--key` overrides both.
+
+**Older binaries:** `ENVISIBLE_KEY` needs v0.0.8 or later. Check whether the installed binary supports it with `envisible keygen --help | grep -q -- --print-key` (both arrived in the same change). If it doesn't, write the key to a file instead:
+```yaml
+- name: Restore envisible key
+  run: |
+    umask 077
+    printf '%s\n' "${{ secrets.ENVISIBLE_KEY }}" > envisible.key
+```
 
 ### KMS CI
 Authenticate the runner to the cloud (workload identity federation for GitHub Actions → GCP/AWS, OIDC, etc.), then `envisible run` just works:
@@ -290,7 +303,7 @@ Authenticate the runner to the cloud (workload identity federation for GitHub Ac
   with:
     workload_identity_provider: ...
     service_account: ...
-- run: envisible run -e .env.test -- npm test
+- run: envisible run -f .env.test -- npm test
 ```
 
 In both cases, add a **lint job** in CI that runs `envisible check` against all candidate files so unencrypted markers fail PRs:
@@ -325,7 +338,7 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 
 - [ ] No plaintext form of any encrypted secret remains in the repo. Grep for old values.
 - [ ] `envisible check <file>` passes on every modified file.
-- [ ] `envisible run -e .env -- env | grep <KEY>` prints the expected decrypted value.
+- [ ] `envisible run -f .env -- env | grep <KEY>` prints the expected decrypted value.
 - [ ] `git status` shows `envisible.pub` staged and `envisible.key` **not** present (local mode) — check `git check-ignore -v envisible.key`.
 - [ ] The app's normal start command, prefixed with `envisible run`, boots successfully.
 - [ ] CI changes pass on a draft branch before merging.
@@ -352,6 +365,8 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 | Install (Go) | `go install github.com/rubysolo/envisible@latest` |
 | Install (Homebrew) | `brew tap rubysolo/tools && brew install envisible` |
 | Generate local keypair | `envisible keygen` |
+| Generate keypair, private key to stdout only (no `envisible.key`) | `envisible keygen --print-key \| <secret-store-put>` |
+| Decrypt with key supplied by value | `ENVISIBLE_KEY=<base64> envisible run -f <envfile> -- <cmd>` |
 | Init from existing KMS key | `envisible kms init --provider {gcp,aws,azure} --resource <ref>` |
 | Provision KMS key | `envisible kms create --provider gcp --project P --location L --keyring R --name K` |
 | Encrypt in place | `envisible encrypt -i <file>` |
@@ -359,7 +374,7 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 | Decrypt to stdout, no markers | `envisible decrypt --strip <file>` |
 | Silence informational banner on stderr | `envisible -q <subcommand> ...` |
 | Edit in `$EDITOR` (decrypt → edit → encrypt) | `envisible edit <file>` |
-| Run with decrypted env injected | `envisible run -e <envfile> -- <cmd> <args...>` |
+| Run with decrypted env injected | `envisible run -f <envfile> -- <cmd> <args...>` |
 | CI lint for unencrypted markers | `for f in <files>; do envisible check "$f"; done` |
 | Install pre-commit hook | `envisible git install-hook` |
 | Set up git diff driver | `envisible git setup` |

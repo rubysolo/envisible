@@ -70,6 +70,8 @@ envisible keygen
 #   Private: envisible.key
 ```
 
+`keygen` refuses to run if either key file already exists, because a new keypair cannot decrypt anything encrypted with the old one. To replace a keypair on purpose, decrypt your files first, then run `envisible keygen --force` and encrypt them again.
+
 ### 2. Add Secrets
 Edit your configuration file and wrap sensitive values in `ENC[...]`.
 
@@ -99,7 +101,7 @@ Use the `run` command to execute your application. Envisible will decrypt the se
 
 ```bash
 # Injects decrypted values into the environment
-envisible run -e .env -- npm start
+envisible run -f .env -- npm start
 ```
 
 *Note: For non-environment variable use cases (like config files), you can decrypt to a temporary file or use the `decrypt` command.*
@@ -194,7 +196,7 @@ envisible keygen --print-key | secret-store set envisible-key
 Not strictly. It is **differently** safe, and the trade is worth making on purpose:
 
 - **Better:** no disk artifact. Nothing to back up, index, `scp`, or find still sitting there in 2027.
-- **Worse:** on Linux, `/proc/<pid>/environ` exposes it to any process running as the same user, and it is inherited by every child process unless the caller scopes it.
+- **Worse:** on Linux, `/proc/<pid>/environ` exposes it to any process running as the same user, and whatever shell or runner exported it passes it to everything else it starts. (Envisible itself does not pass it on; see below.)
 - **Roughly equal:** anything already running as you can read either one.
 
 The mitigation is **scoping, and it belongs to the caller**. A store that injects the material into a single child process puts it in exactly one environment and never in the parent shell:
@@ -204,6 +206,19 @@ secret-store exec envisible-key --as ENVISIBLE_KEY -- envisible run -- npm start
 ```
 
 A CI runner that exports the same variable globally for the whole job gets the weaker version of this. Envisible cannot tell the two apart; the env var is a better provisioning *mechanism*, not an upgrade on its own.
+
+**Envisible does not pass the key on.** `ENVISIBLE_KEY` is removed from the environment of every process envisible starts: the command under `run`, `$EDITOR` under `edit`, and `git`. In the example above, `npm start` receives the decrypted values and not the key that decrypts them, so a compromised dependency can read the secrets it was given but cannot decrypt the rest of the repository. Two consequences:
+
+- A child that itself calls `envisible` (a script under `run` that decrypts a second file) does not inherit the key. Opt in for that one command with `--pass-key`:
+
+  ```bash
+  envisible run --pass-key -- ./scripts/deploy.sh
+  ```
+
+  The flag goes before the command, like `-f` and `-k`; anything after the command is the command's own argument. It leaves an inherited `ENVISIBLE_KEY` in place and does nothing else: a key read from `envisible.key` is not copied into the environment. It exists only on `run`; an editor and git never need the key.
+- Only the inherited variable is dropped. An env file that defines its own `ENVISIBLE_KEY=...` entry is passed to the child like any other entry.
+
+`ENVISIBLE_KEY_PATH`, `ENVISIBLE_PUB_PATH` and `ENVISIBLE_FILE` are paths, not secrets, and are inherited as usual.
 
 ## Values are delivered byte-exactly
 
@@ -343,12 +358,15 @@ aws kms create-key \
 # (note the KeyId from the output)
 aws kms create-alias --alias-name alias/my-app --target-key-id <KEY_ID>
 
-# Register with envisible — full ARN or alias ARN both work
+# Register with envisible — full ARN or alias ARN both work; prefer an ARN over
+# a bare key ID or alias name, since the ARN carries the key's region
 envisible kms init --provider aws \
     --resource arn:aws:kms:us-east-1:123456789012:key/<KEY_ID>
 ```
 
 Auth: the AWS SDK's standard credential chain — env vars, `~/.aws/credentials`, IMDSv2 on EC2, IRSA in EKS, SSO. Required actions: `kms:GetPublicKey` for init, `kms:Decrypt` at runtime.
+
+Region: taken from the key or alias ARN, which overrides `AWS_REGION` and the active profile — KMS keys are regional, so no region needs to be configured to decrypt. A bare key ID or `alias/name` has no region in it and falls back to the standard SDK region settings (`AWS_REGION`, `AWS_DEFAULT_REGION`, the profile's `region`).
 
 **Azure Key Vault** — create an RSA-2048 key:
 
