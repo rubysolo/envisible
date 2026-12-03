@@ -121,6 +121,30 @@ func sealV1(t *testing.T, pub [32]byte, plaintext string) string {
 	return inner
 }
 
+// sealToPubFile encrypts plaintext to the public key in pubData, whichever
+// format it is, and returns the inner text of the ENC[...] marker. It goes
+// through loadEncryptor's own format detection by way of a temp file, so a
+// test using it holds for any keygen default.
+func sealToPubFile(t *testing.T, pubData []byte, plaintext string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "seal.pub")
+	if err := os.WriteFile(path, pubData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	orig := pubKeyPath
+	pubKeyPath = path
+	defer func() { pubKeyPath = orig }()
+	enc, err := loadEncryptor()
+	if err != nil {
+		t.Fatalf("loadEncryptor: %v", err)
+	}
+	inner, err := enc.EncryptValue([]byte(plaintext))
+	if err != nil {
+		t.Fatalf("EncryptValue: %v", err)
+	}
+	return inner
+}
+
 func mustKeypair(t *testing.T) ([32]byte, [32]byte) {
 	t.Helper()
 	pub, priv, err := envcrypto.GenerateKeypair()

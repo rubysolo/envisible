@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rubysolo/envisible/pkg/crypto"
 	"github.com/rubysolo/envisible/pkg/kms"
 	"github.com/rubysolo/envisible/pkg/processor"
 	"github.com/rubysolo/envisible/pkg/ui"
@@ -44,6 +45,9 @@ Examples:
 
 		// 1. Load the currently-registered (old) key. Must be v2 — there's nothing
 		// to rotate in a legacy NaCl project.
+		if data, err := os.ReadFile(pubKeyPath); err == nil && crypto.IsV3PublicKeyFile(data) {
+			return fmt.Errorf("%s is a local v3 key; `kms rotate` only applies to v2 KMS-backed keys", pubKeyPath)
+		}
 		oldInfo, _, err := kms.LoadPublicKey(pubKeyPath)
 		if err != nil {
 			return fmt.Errorf("failed to load current public key: %w", err)

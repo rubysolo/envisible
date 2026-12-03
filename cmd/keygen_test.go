@@ -54,15 +54,11 @@ func TestKeygenPrintKeyRoundTrips(t *testing.T) {
 		t.Fatalf("stdout should be a single newline-terminated line, got %q", out)
 	}
 	material := strings.TrimSuffix(out, "\n")
-	if _, err := envcrypto.DecodeKey(material); err != nil {
+	if _, err := envcrypto.ParsePrivateKeys(material); err != nil {
 		t.Fatalf("stdout is not a decodable private key: %v", err)
 	}
 
-	pub, err := envcrypto.DecodeKey(string(pubData))
-	if err != nil {
-		t.Fatalf("decode envisible.pub: %v", err)
-	}
-	if err := os.WriteFile(".env", []byte("MY_VAR=ENC["+sealV1(t, pub, "round-trip")+"]\n"), 0o644); err != nil {
+	if err := os.WriteFile(".env", []byte("MY_VAR=ENC["+sealToPubFile(t, pubData, "round-trip")+"]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ENVISIBLE_KEY", material)
@@ -91,7 +87,7 @@ func TestKeygenPrintKeyRefusesTTY(t *testing.T) {
 	}
 	// Cobra may echo usage on error; that's fine. A decodable key is not.
 	for _, line := range strings.Split(out, "\n") {
-		if _, decErr := envcrypto.DecodeKey(strings.TrimSpace(line)); decErr == nil {
+		if _, decErr := envcrypto.ParsePrivateKeys(line); decErr == nil {
 			t.Errorf("a private key reached stdout despite the refusal: %q", line)
 		}
 	}
@@ -146,11 +142,7 @@ func existingKeypair(t *testing.T) (sealed string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pub, err := envcrypto.DecodeKey(string(pubData))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return "MY_VAR=ENC[" + sealV1(t, pub, "still-readable") + "]\n"
+	return "MY_VAR=ENC[" + sealToPubFile(t, pubData, "still-readable") + "]\n"
 }
 
 // assertPairStillWorks encrypts with the public key on disk and decrypts with

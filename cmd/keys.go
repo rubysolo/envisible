@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"strings"
 
 	"github.com/rubysolo/envisible/pkg/crypto"
 	"github.com/rubysolo/envisible/pkg/kms"
@@ -15,9 +14,22 @@ import (
 )
 
 // loadEncryptor returns an Encryptor backed by the configured public-key file.
-//   - v2 (JSON descriptor pointing at a cloud KMS key) → EnvelopeEncryptor
-//   - v1 (legacy base64 NaCl public key)               → NaclEncryptor
+// The file decides the format every new value is written in:
+//   - v3 (JSON descriptor, version 3)            → HPKEEncryptor
+//   - v2 (JSON descriptor pointing at a cloud KMS) → EnvelopeEncryptor
+//   - v1 (legacy base64 NaCl public key)          → NaclEncryptor
 func loadEncryptor() (processor.Encryptor, error) {
+	data, err := os.ReadFile(pubKeyPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to load public key: failed to read public key: %w", err)
+	}
+	if crypto.IsV3PublicKeyFile(data) {
+		pub, err := crypto.ParseV3PublicKeyFile(data)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load public key: %w", err)
+		}
+		return processor.HPKEEncryptor{PublicKey: pub}, nil
+	}
 	info, key, err := kms.LoadPublicKey(pubKeyPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load public key: %w", err)
@@ -30,66 +42,80 @@ func loadEncryptor() (processor.Encryptor, error) {
 
 // loadDecryptor returns a Decryptor capable of opening the markers in the file.
 //
-//   - v2 pubkey only        → EnvelopeDecryptor (KMS-backed)
-//   - v1 pubkey + privkey   → NaclDecryptor (legacy)
-//   - v2 pubkey + privkey   → CompositeDecryptor [NaCl, Envelope] (mixed v1/v2 file)
-//   - no pubkey + privkey   → NaclDecryptor (legacy, pubkey not required for decrypt)
+// The private key (ENVISIBLE_KEY, resolved into privKeyMaterial by
+// resolveKeySources, or the file at privKeyPath) holds one key per line: a
+// bare v1 key, a "v3:" key, or both while a project's secrets are rotated
+// from one to the other. A KMS descriptor in envisible.pub adds the v2
+// envelope decryptor. Each decryptor skips markers of other versions, so a
+// mixed file reaches the right key for every marker with no trial decryption.
 //
-// The v1 private key may arrive as material (ENVISIBLE_KEY, resolved into
-// privKeyMaterial by resolveKeySources) or as a file at privKeyPath. Reading the
-// file is best-effort: a project that has fully migrated to v2 won't have one
-// and shouldn't be required to.
+// Reading the private key file is best-effort: a project that is fully on KMS
+// won't have one and shouldn't be required to. envisible.pub is never needed
+// for v1 or v3 decryption.
 func loadDecryptor(ctx context.Context) (processor.Decryptor, error) {
-	info, _, pubErr := kms.LoadPublicKey(pubKeyPath)
-	if pubErr != nil && !errors.Is(pubErr, fs.ErrNotExist) {
-		return nil, fmt.Errorf("failed to load public key: %w", pubErr)
+	var decryptors []processor.Decryptor
+
+	keyText, source, err := readPrivateKeyText()
+	if err != nil {
+		return nil, err
+	}
+	if keyText != "" {
+		keys, err := crypto.ParsePrivateKeys(keyText)
+		if err != nil {
+			// ParsePrivateKeys names a line and a format, never the material.
+			return nil, fmt.Errorf("failed to decode private key%s: %w", source, err)
+		}
+		// Local keys first: they are free, and a v2 decrypt costs a KMS call.
+		if keys.V1 != nil {
+			decryptors = append(decryptors, processor.NaclDecryptor{PrivateKey: *keys.V1})
+		}
+		if keys.V3 != nil {
+			decryptors = append(decryptors, processor.HPKEDecryptor{PrivateKey: *keys.V3})
+		}
 	}
 
-	var naclDec processor.NaclDecryptor
-	haveNacl := false
-	if privKeyMaterial != "" {
-		// ENVISIBLE_KEY carries the key itself. Never name the value in an error:
-		// crypto.DecodeKey's failures report a byte offset or a length, not content.
-		priv, err := crypto.DecodeKey(strings.TrimSpace(privKeyMaterial))
+	if data, err := os.ReadFile(pubKeyPath); err == nil && !crypto.IsV3PublicKeyFile(data) {
+		info, _, err := kms.LoadPublicKey(pubKeyPath)
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode private key from ENVISIBLE_KEY: %w", err)
+			return nil, fmt.Errorf("failed to load public key: %w", err)
 		}
-		naclDec = processor.NaclDecryptor{PrivateKey: priv}
-		haveNacl = true
-	} else {
-		if privData, err := os.ReadFile(privKeyPath); err == nil {
-			warnIfKeyFilePermissive(privKeyPath)
-			priv, err := crypto.DecodeKey(strings.TrimSpace(string(privData)))
+		if info != nil {
+			unwrapper, err := kms.OpenUnwrapper(ctx, info)
 			if err != nil {
-				return nil, fmt.Errorf("failed to decode private key: %w", err)
+				return nil, fmt.Errorf("failed to open KMS unwrapper: %w", err)
 			}
-			naclDec = processor.NaclDecryptor{PrivateKey: priv}
-			haveNacl = true
-		} else if !errors.Is(err, fs.ErrNotExist) {
-			return nil, fmt.Errorf("failed to read private key: %w", err)
+			decryptors = append(decryptors, processor.NewEnvelopeDecryptor(unwrapper, info.PubKey.Size()))
 		}
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("failed to load public key: %w", err)
 	}
 
-	var envDec *processor.EnvelopeDecryptor
-	if info != nil {
-		unwrapper, err := kms.OpenUnwrapper(ctx, info)
-		if err != nil {
-			return nil, fmt.Errorf("failed to open KMS unwrapper: %w", err)
-		}
-		envDec = processor.NewEnvelopeDecryptor(unwrapper, info.PubKey.Size())
-	}
-
-	switch {
-	case envDec != nil && haveNacl:
-		// Mixed file support — try v1 first since it's local and free.
-		return processor.CompositeDecryptor{Decryptors: []processor.Decryptor{naclDec, envDec}}, nil
-	case envDec != nil:
-		return envDec, nil
-	case haveNacl:
-		return naclDec, nil
-	default:
+	switch len(decryptors) {
+	case 0:
 		return nil, fmt.Errorf("no decryption key available (looked for %s and %s)", pubKeyPath, privKeyPath)
+	case 1:
+		return decryptors[0], nil
+	default:
+		return processor.CompositeDecryptor{Decryptors: decryptors}, nil
 	}
+}
+
+// readPrivateKeyText returns the private key text from ENVISIBLE_KEY or the
+// key file, with a phrase naming where it came from for error messages. It
+// returns "" with no error when there is no key file.
+func readPrivateKeyText() (text, source string, err error) {
+	if privKeyMaterial != "" {
+		return privKeyMaterial, " from ENVISIBLE_KEY", nil
+	}
+	data, err := os.ReadFile(privKeyPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("failed to read private key: %w", err)
+	}
+	warnIfKeyFilePermissive(privKeyPath)
+	return string(data), "", nil
 }
 
 // loadProvider loads both an Encryptor and Decryptor for commands that round-trip

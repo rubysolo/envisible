@@ -15,6 +15,11 @@ import (
 // writing envisible.key, so it can be piped straight into a secret store.
 var printKey bool
 
+// keygenFormat is the --format flag: which wire format the new keypair
+// writes. v3 (post-quantum hybrid) unless a project needs to stay readable by
+// releases older than v3.
+var keygenFormat string
+
 // forceKeygen is the --force flag: replace an existing key file. Without it
 // keygen refuses, because the old private key is the only thing that can
 // decrypt what was encrypted with it.
@@ -57,7 +62,7 @@ var keygenCmd = &cobra.Command{
 			}
 		}
 
-		pub, priv, err := crypto.GenerateKeypair()
+		pubBytes, privText, err := generateKeypair(keygenFormat)
 		if err != nil {
 			return err
 		}
@@ -66,7 +71,7 @@ var keygenCmd = &cobra.Command{
 		// private key is worse than useless: everything encrypted from then on
 		// can be decrypted by nothing. So nothing on disk changes until every
 		// step that can realistically fail has succeeded.
-		pubFile, err := stageFile(pubKeyPath, []byte(crypto.EncodeKey(pub)), 0644, false)
+		pubFile, err := stageFile(pubKeyPath, pubBytes, 0644, false)
 		if err != nil {
 			return err
 		}
@@ -74,7 +79,7 @@ var keygenCmd = &cobra.Command{
 		if printKey {
 			// Emit the private key first. If the write fails nobody has the
 			// key, so the public half must not be left behind.
-			if _, err := fmt.Fprintln(cmd.OutOrStdout(), crypto.EncodeKey(priv)); err != nil {
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), privText); err != nil {
 				pubFile.discard()
 				return fmt.Errorf("failed to write the private key to stdout: %w", err)
 			}
@@ -88,7 +93,7 @@ var keygenCmd = &cobra.Command{
 		}
 
 		// Always 0600, even over an existing key file with looser permissions.
-		privFile, err := stageFile(privKeyPath, []byte(crypto.EncodeKey(priv)), 0600, false)
+		privFile, err := stageFile(privKeyPath, []byte(privText), 0600, false)
 		if err != nil {
 			pubFile.discard()
 			return err
@@ -112,6 +117,31 @@ var keygenCmd = &cobra.Command{
 		ui.KV("Private", privKeyPath)
 		return nil
 	},
+}
+
+// generateKeypair returns the envisible.pub contents and the private key line
+// for a new keypair in the given format.
+func generateKeypair(format string) (pubFile []byte, privLine string, err error) {
+	switch format {
+	case "v3":
+		pub, priv, err := crypto.GenerateV3Keypair()
+		if err != nil {
+			return nil, "", err
+		}
+		line, err := crypto.EncodeV3PrivateKey(priv)
+		if err != nil {
+			return nil, "", err
+		}
+		return crypto.EncodeV3PublicKeyFile(pub), line, nil
+	case "v1":
+		pub, priv, err := crypto.GenerateKeypair()
+		if err != nil {
+			return nil, "", err
+		}
+		return []byte(crypto.EncodeKey(pub)), crypto.EncodeKey(priv), nil
+	default:
+		return nil, "", fmt.Errorf("unknown --format %q: use v3 (the default) or v1", format)
+	}
 }
 
 // existingPaths returns the paths that already exist, in the order given. Lstat,
@@ -147,6 +177,7 @@ func restorePublicKey(old []byte, readErr error) error {
 }
 
 func init() {
+	keygenCmd.Flags().StringVar(&keygenFormat, "format", "v3", "key format: v3 (post-quantum hybrid) or v1 (NaCl, readable by releases before v3)")
 	keygenCmd.Flags().BoolVar(&forceKeygen, "force", false, "replace existing key files (secrets encrypted with the old keypair become undecryptable)")
 	keygenCmd.Flags().BoolVar(&printKey, "print-key", false, "write the private key to stdout instead of a file (refused when stdout is a terminal)")
 	rootCmd.AddCommand(keygenCmd)

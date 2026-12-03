@@ -38,7 +38,7 @@ func TestPayloadGoesToStdoutAndChatterToStderr(t *testing.T) {
 	}{
 		{name: "decrypt", args: []string{"decrypt", ".env"}, want: "MY_VAR=ENC[" + secret + "]"},
 		{name: "decrypt --strip", args: []string{"decrypt", "--strip", ".env"}, want: "MY_VAR=" + secret},
-		{name: "encrypt -", stdin: "password: ENC[hello]\n", args: []string{"encrypt", "-"}, want: "password: ENC[v1:"},
+		{name: "encrypt -", stdin: "password: ENC[hello]\n", args: []string{"encrypt", "-"}, want: "password: ENC[v1:"}, // the fixture holds a v1 keypair
 		// --force: the fixture already holds a keypair, which keygen will not replace without it.
 		{name: "keygen --print-key", args: []string{"keygen", "--print-key", "--force"}},
 		{
@@ -77,7 +77,7 @@ func TestPayloadGoesToStdoutAndChatterToStderr(t *testing.T) {
 				want := c.want
 				if want == "" {
 					want = strings.TrimSuffix(stdout, "\n")
-					if _, err := envcrypto.DecodeKey(want); err != nil {
+					if _, err := envcrypto.ParsePrivateKeys(want); err != nil {
 						t.Fatalf("stdout %q is not a private key: %v", stdout, err)
 					}
 				}

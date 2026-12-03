@@ -26,7 +26,7 @@ var versionPrefix = regexp.MustCompile(`^v\d+:`)
 var ErrSkip = errors.New("marker version not handled")
 
 // IsEncryptedInner reports whether the contents of an ENC[...] marker carry a
-// version prefix (e.g. "v1:..." or "v2:...").
+// version prefix (e.g. "v1:", "v2:" or "v3:").
 func IsEncryptedInner(inner string) bool {
 	return versionPrefix.MatchString(inner)
 }
@@ -61,6 +61,15 @@ func StructureCheck(inner string, v2WrappedSize int) error {
 		min := v2MinBlobLen(v2WrappedSize)
 		if len(data) < min {
 			return fmt.Errorf("v2: ciphertext truncated (%d bytes, need at least %d)", len(data), min)
+		}
+		return nil
+	case strings.HasPrefix(inner, "v3:"):
+		data, err := base64.StdEncoding.DecodeString(inner[3:])
+		if err != nil {
+			return fmt.Errorf("v3: base64 decode: %w", err)
+		}
+		if len(data) < crypto.V3Overhead {
+			return fmt.Errorf("v3: ciphertext truncated (%d bytes, need at least %d)", len(data), crypto.V3Overhead)
 		}
 		return nil
 	case versionPrefix.MatchString(inner):
@@ -102,6 +111,33 @@ func (d NaclDecryptor) DecryptMarker(_ context.Context, inner string) ([]byte, e
 		return nil, ErrSkip
 	}
 	return crypto.Decrypt(inner[3:], d.PrivateKey)
+}
+
+// HPKEEncryptor emits v3: markers: base64( enc || ciphertext ) from one HPKE
+// seal per value, so every marker carries its own key material and needs only
+// the public key to write.
+type HPKEEncryptor struct{ PublicKey crypto.V3PublicKey }
+
+func (e HPKEEncryptor) EncryptValue(plaintext []byte) (string, error) {
+	blob, err := crypto.SealV3(e.PublicKey, plaintext)
+	if err != nil {
+		return "", err
+	}
+	return "v3:" + base64.StdEncoding.EncodeToString(blob), nil
+}
+
+// HPKEDecryptor handles v3: markers. Like v1, decryption is purely local.
+type HPKEDecryptor struct{ PrivateKey crypto.V3PrivateKey }
+
+func (d HPKEDecryptor) DecryptMarker(_ context.Context, inner string) ([]byte, error) {
+	if !strings.HasPrefix(inner, "v3:") {
+		return nil, ErrSkip
+	}
+	blob, err := base64.StdEncoding.DecodeString(inner[3:])
+	if err != nil {
+		return nil, fmt.Errorf("v3: base64 decode: %w", err)
+	}
+	return crypto.OpenV3(d.PrivateKey, blob)
 }
 
 // v2NonceLen is the secretbox nonce length in a v2 blob.
