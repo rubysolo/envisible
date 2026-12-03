@@ -415,7 +415,7 @@ Both of these are **key hygiene**: they're the right move when the old key is fi
 
 ## Re-encrypting does not rotate a secret
 
-There is no `envisible migrate`, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break. Here's why re-encrypting doesn't do what you want.
+There is no `migrate` command, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break. Here's why re-encrypting doesn't do what you want.
 
 Envisible ciphertext is made to be committed. Once a value has been pushed, its ciphertext is in every clone, fork, CI cache and backup of the repo, and re-encrypting the file doesn't touch any of those copies. Anyone worried about the old encryption being broken later can simply keep the old ciphertext. That's "harvest now, decrypt later." **Re-encrypting changes who can read the file from now on. It never changes who can read what was already published.**
 
