@@ -24,6 +24,13 @@ decrypts with every later one.
   file so far), a `v3:` line a v3 key. Holding both lets a project decrypt v1 markers while it
   rotates those secrets. At most one key per format.
 - `keygen --format v1` writes the legacy keypair.
+- **`keygen --add` moves an existing v1 project to v3.** It appends a v3 key to
+  `envisible.key`, keeping the v1 line exactly as it was, and replaces `envisible.pub`, so new
+  values are written as v3 while old ones still decrypt. No ciphertext changes. With
+  `--print-key` it prints only the new line, for keys kept in `ENVISIBLE_KEY` or a secret
+  store. Refused for KMS-backed projects.
+- **`check --min-version v3`** reports every marker in an older format with its position and
+  fails while any remain, so CI can track a rotation. It needs no key.
 
 ### Changed
 
@@ -36,9 +43,6 @@ decrypts with every later one.
 - `keygen` ends `envisible.key` with a newline, so key files can be combined with `cat`. A
   line holding two keys run together is reported as such.
 - Building from source needs Go 1.26 (for `crypto/hpke`).
-
-### Changed
-
 - **`kms rotate` help and the README now say what rotation is for.** Re-wrapping under a new
   key retires a key that is still trustworthy. It does not protect ciphertext already in git
   history, so a leaked key or a weakened algorithm means rotating the secrets themselves. A new
