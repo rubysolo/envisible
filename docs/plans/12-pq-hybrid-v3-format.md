@@ -1,7 +1,7 @@
 # Plan 12 — A post-quantum `v3:` format for local keys
 
 **Kind:** feature, **security** (new wire format)
-**Status:** proposed
+**Status:** in progress
 **Depends on:** [ADR 0002](../adr/0002-no-format-migration-command.md) (no format-migration
 command); 07 (wire-format exemplars, landed)
 
@@ -221,7 +221,8 @@ envisible check --min-version v3 .env config.yaml
    `EncryptAfterEdit`. Separate PR. Test-first: edit one value in a
    three-value file and assert the other two markers are byte-identical afterwards. That
    test fails on today's code.
-2. **Toolchain:** `go 1.26.0` in `go.mod`.
+2. **Toolchain:** `go 1.26.0` in `go.mod`. *Steps 2–6 (without `--add`) and 8 done; see
+   below for what landed beyond the plan.*
 3. **`pkg/crypto` (or a new `pkg/crypto/v3`):** `GenerateV3`, `EncryptV3`, `DecryptV3`,
    key encode and decode with the `v3:` prefix. Thin wrappers over `crypto/hpke`.
 4. **`pkg/processor`:** `HPKEEncryptor` and `HPKEDecryptor` (`ErrSkip` on non-`v3:`), plus
@@ -279,6 +280,21 @@ envisible check --min-version v3 .env config.yaml
 - The v3 exemplar is committed and pinned.
 - The older-release behavior is checked by hand and recorded in the PR.
 - The docs are updated and ADR 0002 is accepted.
+
+## What implementation added
+
+- **`run` refuses markers no loaded key can open.** Testing a pre-v3 binary against a mixed
+  project found that an old `run` with only the v1 key hands a `v3:` marker's raw ciphertext
+  to the child, silently, and exits 0. Current releases had the same gap for any version
+  without a loaded key, including `v2:` without a KMS descriptor. `run` now errors before
+  starting the child; `decrypt` warns. Old releases can't be fixed, so the README tells
+  projects to upgrade every reader before writing the first v3 value.
+- **`keygen` ends `envisible.key` with a newline**, and a line holding two keys run together
+  (`cat old.key new.key` over a file without one) gets its own error.
+- **One key per format version.** Every marker reaches exactly one key, with no trial
+  decryption.
+- The v3 exemplar lives in its own `exemplar_v3.env` / `exemplar_v3.key`, generated from
+  commit e97e8b9, so the v1/v2 exemplar tests are untouched.
 
 ## Follow-ups
 

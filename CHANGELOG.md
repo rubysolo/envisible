@@ -14,6 +14,29 @@ decrypts with every later one.
 
 ## [Unreleased]
 
+### Added
+
+- **`v3:`, a post-quantum wire format for local keys.** HPKE from Go's standard library with
+  one fixed suite: ML-KEM-768 + X25519 (X-Wing), HKDF-SHA256, ChaCha20-Poly1305. Every value
+  carries its own encapsulation, so a marker is about 1.5 KB and still needs only
+  `envisible.pub` to write. See "Local key formats" in the README.
+- **Key files and `ENVISIBLE_KEY` hold one key per line**: a bare line is a v1 key (every key
+  file so far), a `v3:` line a v3 key. Holding both lets a project decrypt v1 markers while it
+  rotates those secrets. At most one key per format.
+- `keygen --format v1` writes the legacy keypair.
+
+### Changed
+
+- **Breaking: `keygen` writes a v3 keypair by default.** Releases before this one can't read
+  a v3 project. Upgrade everything that reads a project before it writes its first v3 value:
+  an old release holding only a v1 key passes a `v3:` marker through to `run` unchanged.
+- **`run` refuses a marker no loaded key can open** — a `v3:` marker with only the v1 key, or
+  a `v2:` marker with no KMS descriptor — instead of handing the raw ciphertext to the child.
+  `decrypt` warns about it on stderr and carries on.
+- `keygen` ends `envisible.key` with a newline, so key files can be combined with `cat`. A
+  line holding two keys run together is reported as such.
+- Building from source needs Go 1.26 (for `crypto/hpke`).
+
 ### Changed
 
 - **`kms rotate` help and the README now say what rotation is for.** Re-wrapping under a new

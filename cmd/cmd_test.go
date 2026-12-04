@@ -280,7 +280,7 @@ func TestEncryptDecryptWorkflow(t *testing.T) {
 	}
 
 	encrypted, _ := os.ReadFile(confFile)
-	if !bytes.Contains(encrypted, []byte("ENC[v1:")) {
+	if !bytes.Contains(encrypted, []byte("ENC[v3:")) {
 		t.Errorf("file was not encrypted: %s", string(encrypted))
 	}
 
@@ -318,7 +318,7 @@ func TestCheck(t *testing.T) {
 
 	// Case 2: Has a v1: prefix but is structurally too short to be a real ciphertext.
 	// Pre-step-11 this would have passed; the structure check should now flag it.
-	os.WriteFile(confFile, []byte("password: ENC[v1:fake]"), 0644)
+	os.WriteFile(confFile, []byte("password: ENC[v3:fake]"), 0644)
 	resetRoot(nil)
 	rootCmd.SetArgs([]string{"check", confFile})
 	if err := rootCmd.Execute(); err == nil || !contains(err.Error(), "found 1 malformed markers in config.yaml") {
@@ -484,7 +484,7 @@ func TestDecryptTextconv(t *testing.T) {
 	t.Chdir(tmpDir)
 
 	confFile := "config.yaml"
-	content := "secret: ENC[v1:something]"
+	content := "secret: ENC[v3:something]"
 	os.WriteFile(confFile, []byte(content), 0644)
 
 	// Try decrypt without keys but with --textconv
@@ -595,8 +595,8 @@ func TestPartialEncryptionWorkflow(t *testing.T) {
 
 	t.Chdir(tmpDir)
 
-	// 1. Keygen
-	mustRun(t, "keygen")
+	// 1. Keygen. A v1 project: VAR1's marker is crafted below with the v1 encoder.
+	mustRun(t, "keygen", "--format", "v1")
 
 	// 2. Create a partially encrypted file
 	// We'll use a fake v1: marker for VAR1, and plain for VAR2.
@@ -746,7 +746,7 @@ func TestDefaultFileUsedWhenNoArgProvided(t *testing.T) {
 	}
 
 	encrypted, _ := os.ReadFile(customFile)
-	if !bytes.Contains(encrypted, []byte("ENC[v1:")) {
+	if !bytes.Contains(encrypted, []byte("ENC[v3:")) {
 		t.Errorf("file was not encrypted when using -f flag: %s", string(encrypted))
 	}
 
@@ -890,7 +890,7 @@ func TestAllCommandsUseGlobalFilePath(t *testing.T) {
 	}
 
 	encrypted, _ := os.ReadFile(testFile)
-	if !bytes.Contains(encrypted, []byte("ENC[v1:")) {
+	if !bytes.Contains(encrypted, []byte("ENC[v3:")) {
 		t.Errorf("encrypt with -f didn't work: %s", string(encrypted))
 	}
 
@@ -988,7 +988,7 @@ func TestCheckStillPassesOnTwoMarkersPerLine(t *testing.T) {
 		t.Fatalf("encrypt: %v", err)
 	}
 	encrypted, _ := os.ReadFile(confFile)
-	if n := bytes.Count(encrypted, []byte("ENC[v1:")); n != 2 {
+	if n := bytes.Count(encrypted, []byte("ENC[v3:")); n != 2 {
 		t.Fatalf("expected 2 encrypted markers, got %d: %s", n, encrypted)
 	}
 
@@ -1043,7 +1043,7 @@ func TestEncryptSucceedsWithUnterminatedMarkerInComment(t *testing.T) {
 	if !bytes.Contains(after, []byte("# TODO: wrap this in ENC[")) {
 		t.Errorf("comment was rewritten: %s", after)
 	}
-	if !bytes.Contains(after, []byte("password: ENC[v1:")) {
+	if !bytes.Contains(after, []byte("password: ENC[v3:")) {
 		t.Errorf("real value was not encrypted: %s", after)
 	}
 }
@@ -1343,7 +1343,7 @@ func TestEncryptReadsStdin(t *testing.T) {
 		t.Fatalf("encrypt -: %v", err)
 	}
 
-	if !contains(out.String(), "ENC[v1:") {
+	if !contains(out.String(), "ENC[v3:") {
 		t.Errorf("expected ciphertext on stdout, got %q", out.String())
 	}
 	if contains(out.String(), "hello") {
@@ -1463,7 +1463,7 @@ func TestFileFlagDashBehavesLikePositionalDash(t *testing.T) {
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("encrypt -f -: %v", err)
 	}
-	if !contains(out.String(), "ENC[v1:") {
+	if !contains(out.String(), "ENC[v3:") {
 		t.Errorf("expected ciphertext on stdout, got %q", out.String())
 	}
 
@@ -1557,7 +1557,7 @@ func TestStdinAcceptsARedirectedFile(t *testing.T) {
 	if err := rootCmd.Execute(); err != nil {
 		t.Fatalf("encrypt - from a redirected file: %v", err)
 	}
-	if !contains(out.String(), "ENC[v1:") {
+	if !contains(out.String(), "ENC[v3:") {
 		t.Errorf("expected ciphertext on stdout, got %q", out.String())
 	}
 }
@@ -1591,7 +1591,7 @@ func TestFileNamedDashIsReachableViaDotSlash(t *testing.T) {
 		t.Fatalf("encrypt -i ./-: %v", err)
 	}
 	onDisk, _ = os.ReadFile("-")
-	if !bytes.Contains(onDisk, []byte("ENC[v1:")) {
+	if !bytes.Contains(onDisk, []byte("ENC[v3:")) {
 		t.Errorf("./- should have been encrypted in place; got %q", onDisk)
 	}
 }
@@ -1699,9 +1699,9 @@ func TestInPlaceWritersFollowSymlinks(t *testing.T) {
 		args    []string
 		want    string // substring expected in the resolved target afterwards
 	}{
-		{"encrypt -i", "password: ENC[old]\n", []string{"encrypt", "-i", "link.yaml"}, "password: ENC[v1:"},
+		{"encrypt -i", "password: ENC[old]\n", []string{"encrypt", "-i", "link.yaml"}, "password: ENC[v3:"},
 		{"decrypt -i", "", []string{"decrypt", "-i", "link.yaml"}, "password: ENC[old]"},
-		{"edit", "", []string{"edit", "link.yaml"}, "password: ENC[v1:"},
+		{"edit", "", []string{"edit", "link.yaml"}, "password: ENC[v3:"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

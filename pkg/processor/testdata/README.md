@@ -15,6 +15,8 @@ every file ever committed.
 | `exemplars.env` | one `v1:` marker written by `v0.0.1` (c7038ff) and one `v2:` marker written by `v0.0.5` (9eec89c) |
 | `exemplar_v1.key` | the NaCl private key the v1 marker is sealed to (base64, as `keygen` writes it) |
 | `exemplar_v2_rsa.pem` | the RSA-2048 private key (PKCS#8) the v2 data key is wrapped to; it stands in for a cloud KMS key |
+| `exemplar_v3.env` | one `v3:` marker written by the first v3 encoder, commit e97e8b9 (kept in its own file so the v1/v2 tests above are untouched) |
+| `exemplar_v3.key` | the v3 private key line (`v3:` + base64 32-byte X-Wing seed) the v3 marker is sealed to |
 
 The keys are test-only. They were generated for this directory, have never
 protected anything, and are the only `*.key` / `*.pem` / `*.env` files exempted
@@ -27,17 +29,18 @@ byte-identical from `v0.0.1` through `v0.0.7`, so a second v1 exemplar would be
 the same evidence twice. Each one comes from the **first release that wrote that
 format**, which makes it evidence about files in the wild rather than a
 restatement of today's code. Regenerating one with the current tree would
-destroy exactly that property. If a `v3:` format is ever introduced, add its
-exemplar next to these two in the same change, and leave these alone.
+destroy exactly that property. The `v3:` exemplar was added with the format
+itself; the v1 and v2 exemplars were left alone.
 
 ## Plaintexts
 
-Both values carry a NUL, multi-byte UTF-8, a `]`, a `[` and a newline, so
+All three values carry a NUL, multi-byte UTF-8, a `]`, a `[` and a newline, so
 decrypting them also exercises today's output escaping. As Go string literals:
 
 ```go
 "v1 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
 "v2 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
+"v3 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
 ```
 
 ## How they were produced
@@ -159,6 +162,61 @@ func main() {
 	fmt.Println(inner)
 }
 ```
+
+### v3, from e97e8b9
+
+The v3 format was introduced on a branch, so its exemplar comes from the commit
+that first contained the encoder rather than from a tag. That commit is what
+the first v3 release ships, so the exemplar is still evidence about files in the
+wild. `git archive e97e8b9 | tar -x -C ../src`, then:
+
+```
+module exemplargen
+
+go 1.26.0
+
+require github.com/rubysolo/envisible v0.0.0
+
+replace github.com/rubysolo/envisible => ../src
+```
+
+```go
+// Generates the v3 exemplar with the first v3 encoder (envisible e97e8b9).
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"github.com/rubysolo/envisible/pkg/crypto"
+	"github.com/rubysolo/envisible/pkg/processor"
+)
+
+const plaintext = "v3 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
+
+func main() {
+	pub, priv, err := crypto.GenerateV3Keypair()
+	if err != nil {
+		panic(err)
+	}
+	line, err := crypto.EncodeV3PrivateKey(priv)
+	if err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile("exemplar_v3.key", []byte(line+"\n"), 0o600); err != nil {
+		panic(err)
+	}
+	inner, err := processor.HPKEEncryptor{PublicKey: pub}.EncryptValue([]byte(plaintext))
+	if err != nil {
+		panic(err)
+	}
+	// EncryptValue already returns the full marker inner, "v3:" included.
+	fmt.Println(inner)
+}
+```
+
+The marker inner went into `exemplar_v3.env` as `EXEMPLAR_V3=ENC[<inner>]`,
+unchanged. Built with go1.27.1.
 
 ## One-time cross-check against `v0.0.7`
 

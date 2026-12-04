@@ -1,8 +1,8 @@
 # ADR 0002 — No format-migration command
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-03
-- **Related:** the post-quantum `v3:` format (plan not yet written); README
+- **Related:** [plan 12](../plans/12-pq-hybrid-v3-format.md), the post-quantum `v3:` format; README
   ["Re-encrypting does not rotate a secret"](../../README.md#re-encrypting-does-not-rotate-a-secret)
 
 ## Context

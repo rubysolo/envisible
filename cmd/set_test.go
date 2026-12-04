@@ -91,7 +91,7 @@ func TestSetAppendsANewKeyAndLeavesTheRestOfTheFileAlone(t *testing.T) {
 	if !strings.HasPrefix(got, original) {
 		t.Errorf("the existing file was not preserved byte-for-byte:\n got %q\nwant prefix %q", got, original)
 	}
-	if !strings.Contains(got, "API_KEY=ENC[v1:") {
+	if !strings.Contains(got, "API_KEY=ENC[v3:") {
 		t.Errorf("no v1 marker was appended: %q", got)
 	}
 	if strings.Contains(got, "sk_live_abc") {
@@ -112,7 +112,7 @@ func TestSetUpdatesAnExistingKeyInPlace(t *testing.T) {
 	}
 
 	got := string(readFile(t, ".env"))
-	if !strings.HasPrefix(got, "  export API_KEY=ENC[v1:") {
+	if !strings.HasPrefix(got, "  export API_KEY=ENC[v3:") {
 		t.Errorf("indentation or the export prefix was lost: %q", got)
 	}
 	if !strings.Contains(got, "]   # rotate me\n") {
@@ -309,7 +309,7 @@ func TestSetWorksWithOnlyThePublicKeyPresent(t *testing.T) {
 	}
 
 	got := string(readFile(t, ".env"))
-	if !contains(got, "API_KEY=ENC[v1:") {
+	if !contains(got, "API_KEY=ENC[v3:") {
 		t.Errorf("expected ciphertext, got %q", got)
 	}
 	if contains(got, "no-private-key-needed") {
@@ -397,7 +397,7 @@ func TestSetTrimsExactlyOneTrailingNewlineAndRawKeepsIt(t *testing.T) {
 // code alone.
 func TestSetOnEmptyStdinLeavesTheFileByteIdentical(t *testing.T) {
 	setupKeyedTempDir(t)
-	writeFile(t, ".env", "API_KEY=ENC[v1:existing-and-precious]\n", 0644)
+	writeFile(t, ".env", "API_KEY=ENC[v3:existing-and-precious]\n", 0644)
 	before := readFile(t, ".env")
 
 	err, stdout, stderr := runSet(t, "", ".env", "API_KEY", "-")
@@ -420,7 +420,7 @@ func TestSetAllowEmptyWritesAnEmptyValue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("set --allow-empty: %v", err)
 	}
-	if got := string(readFile(t, ".env")); !contains(got, "API_KEY=ENC[v1:") {
+	if got := string(readFile(t, ".env")); !contains(got, "API_KEY=ENC[v3:") {
 		t.Errorf("expected a marker, got %q", got)
 	}
 	if got := envOf(t, ".env")["API_KEY"]; got != "" {
@@ -491,7 +491,7 @@ func TestSetRejectsAJSONPayloadKeyThatIsNotAVariableName(t *testing.T) {
 
 func TestSetRejectsAYAMLTargetAndPointsAtEdit(t *testing.T) {
 	setupKeyedTempDir(t)
-	writeFile(t, "config.yaml", "---\npassword: ENC[v1:abc]\napi_key: ENC[v1:def]\n", 0644)
+	writeFile(t, "config.yaml", "---\npassword: ENC[v3:abc]\napi_key: ENC[v3:def]\n", 0644)
 	before := readFile(t, "config.yaml")
 
 	err, _, _ := runSet(t, "value", "config.yaml", "API_KEY", "-")
@@ -535,7 +535,7 @@ func TestSetRequiresTheStdinMarker(t *testing.T) {
 // cannot silence it, and the exit code says whether anything would change.
 func TestSetDryRunWritesNothingAndReportsTheActions(t *testing.T) {
 	setupKeyedTempDir(t)
-	writeFile(t, ".env", "EXISTING=ENC[v1:abc]\n", 0644)
+	writeFile(t, ".env", "EXISTING=ENC[v3:abc]\n", 0644)
 	before := readFile(t, ".env")
 
 	out := &bytes.Buffer{}
@@ -801,7 +801,7 @@ func TestSetWarnsOnAnUnmatchedTrailingBracketButStillWrites(t *testing.T) {
 	if !contains(stderr, "unmatched ']'") {
 		t.Errorf("expected the ambiguity warning encrypt would give; stderr %q", stderr)
 	}
-	if got := string(readFile(t, ".env")); !contains(got, "B=ENC[v1:") {
+	if got := string(readFile(t, ".env")); !contains(got, "B=ENC[v3:") {
 		t.Errorf("the write did not happen: %q", got)
 	}
 }
@@ -820,7 +820,7 @@ func TestSetFollowsASymlinkedTarget(t *testing.T) {
 	if info, err := os.Lstat("link.env"); err != nil || info.Mode()&os.ModeSymlink == 0 {
 		t.Fatalf("link.env is no longer a symlink: the link was replaced instead of followed")
 	}
-	if got := string(readFile(t, "real.env")); !contains(got, "A=ENC[v1:") {
+	if got := string(readFile(t, "real.env")); !contains(got, "A=ENC[v3:") {
 		t.Errorf("the symlink's target was not updated: %q", got)
 	}
 	info, err := os.Stat("real.env")

@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/rubysolo/envisible/pkg/processor"
+	"github.com/rubysolo/envisible/pkg/ui"
 	"github.com/spf13/cobra"
 )
 
@@ -39,6 +40,14 @@ var decryptCmd = &cobra.Command{
 
 		decrypted, defects, err := processor.DecryptContentWithDefects(cmd.Context(), content, dec, !stripMarkers)
 		warnDefects(name, content, defects)
+		// A marker no loaded key can open stays as it is. Say so, except under
+		// git's textconv, which runs on every diff and is already silent when
+		// there is no key at all.
+		if !textconv {
+			for _, msg := range unopenableMarkers(name, content, dec, " left encrypted") {
+				ui.Warn("%s", msg)
+			}
+		}
 		if err != nil {
 			if textconv {
 				fmt.Fprint(cmd.OutOrStdout(), string(content))

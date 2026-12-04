@@ -66,6 +66,15 @@ again):
 			ui.Info("Loading environment from %s", filePath)
 		}
 
+		// A marker no loaded key can open would reach the child as its raw
+		// ciphertext. Starting an app with that as its password is never
+		// right, so refuse before decrypting anything. (Malformed markers
+		// still only warn: those are typos, this is a missing key.)
+		if missing := unopenableMarkers(filePath, content, dec, ""); len(missing) > 0 {
+			return fmt.Errorf("%s (loaded: %s). Add the missing key line to %s or ENVISIBLE_KEY",
+				strings.Join(missing, "; "), loadedKeyVersions(dec), privKeyPath)
+		}
+
 		extraEnv, defects, err := processor.ExtractEnvWithDefects(cmd.Context(), content, dec)
 		warnDefects(filePath, content, defects)
 		if err != nil {

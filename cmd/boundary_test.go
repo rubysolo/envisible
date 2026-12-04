@@ -118,8 +118,8 @@ func TestInPlaceWritesSucceedOnAWritableDirectory(t *testing.T) {
 	if !strings.Contains(stderr, "File "+path+" encrypted in-place.") {
 		t.Errorf("stderr = %q, want the in-place confirmation", stderr)
 	}
-	if got := string(readFile(t, path)); !strings.HasPrefix(got, "A=ENC[v1:") {
-		t.Errorf("file after encrypt -i = %q, want a v1 marker", got)
+	if got := string(readFile(t, path)); !strings.HasPrefix(got, "A=ENC[v3:") {
+		t.Errorf("file after encrypt -i = %q, want a v3 marker", got)
 	}
 	if _, _, err := runRoot(t, "decrypt", "-i", path); err != nil {
 		t.Fatalf("decrypt -i: %v", err)
