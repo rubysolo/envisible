@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -25,6 +26,10 @@ var keygenFormat string
 // decrypt what was encrypted with it.
 var forceKeygen bool
 
+// addKey is the --add flag: give a v1 project a v3 key alongside its v1 one,
+// instead of replacing the keypair.
+var addKey bool
+
 // keygenStdoutIsTTY reports whether the process stdout is attached to a
 // terminal. Indirected through a variable so tests can simulate both answers.
 var keygenStdoutIsTTY = func() bool {
@@ -43,6 +48,9 @@ var keygenCmd = &cobra.Command{
 		// The one thing worse than a key file is a key in scrollback.
 		if printKey && keygenStdoutIsTTY() {
 			return errors.New("refusing to print the private key to a terminal: redirect stdout, e.g. `envisible keygen --print-key | your-secret-store set envisible-key`")
+		}
+		if addKey {
+			return keygenAdd(cmd)
 		}
 
 		// A new keypair over an existing one is not recoverable: every secret
@@ -119,6 +127,141 @@ var keygenCmd = &cobra.Command{
 	},
 }
 
+// keygenAdd is `keygen --add`: the way into v3 for a project that has a v1
+// keypair. It appends a v3 private key line to envisible.key (or prints only
+// that line with --print-key) and replaces envisible.pub with the v3 public
+// key. The v1 private key is kept byte for byte, and no ciphertext changes:
+// existing v1 values stay readable, and new values are written as v3.
+func keygenAdd(cmd *cobra.Command) error {
+	if cmd.Flags().Changed("format") && keygenFormat != "v3" {
+		return fmt.Errorf("--add only adds a v3 key; --format %s cannot be combined with it", keygenFormat)
+	}
+	if forceKeygen {
+		return errors.New("--add never replaces a key, so --force does not apply; drop one of them")
+	}
+
+	// The public key says what the project is today.
+	pubData, err := os.ReadFile(pubKeyPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%s not found: --add adds a v3 key to an existing v1 project; for a new project run `envisible keygen`", pubKeyPath)
+	}
+	if err != nil {
+		return fmt.Errorf("failed to read public key: %w", err)
+	}
+	switch {
+	case crypto.IsV3PublicKeyFile(pubData):
+		return fmt.Errorf("%s is already a v3 public key; there is nothing to add", pubKeyPath)
+	case len(bytes.TrimSpace(pubData)) > 0 && bytes.TrimSpace(pubData)[0] == '{':
+		return fmt.Errorf("%s is a KMS key descriptor: --add only applies to local v1 keys. KMS-backed v3 is not supported yet (see the follow-ups in docs/plans/12-pq-hybrid-v3-format.md)", pubKeyPath)
+	}
+	if _, err := crypto.DecodeKey(string(bytes.TrimSpace(pubData))); err != nil {
+		return fmt.Errorf("%s is not a v1 public key: %w", pubKeyPath, err)
+	}
+
+	// The existing private keys, wherever envisible reads them from. A key
+	// appended to envisible.key while ENVISIBLE_KEY is set would never be
+	// read, and a second v3 key is not supported.
+	var existing []byte
+	if printKey {
+		if privKeyMaterial != "" {
+			if err := refuseSecondV3Key(privKeyMaterial, "ENVISIBLE_KEY"); err != nil {
+				return err
+			}
+		}
+	} else {
+		if privKeyMaterial != "" {
+			return fmt.Errorf("ENVISIBLE_KEY is set, so %s is not read and a key appended to it would be ignored. Run `envisible keygen --add --print-key` and add the printed line to ENVISIBLE_KEY", privKeyPath)
+		}
+		existing, err = os.ReadFile(privKeyPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("%s not found. If the v1 private key lives in a secret store, run `envisible keygen --add --print-key` and add the printed line there", privKeyPath)
+		}
+		if err != nil {
+			return fmt.Errorf("failed to read private key: %w", err)
+		}
+		if err := refuseSecondV3Key(string(existing), privKeyPath); err != nil {
+			return err
+		}
+	}
+
+	pubBytes, privLine, err := generateKeypair("v3")
+	if err != nil {
+		return err
+	}
+	pubFile, err := stageFile(pubKeyPath, pubBytes, 0644, true)
+	if err != nil {
+		return err
+	}
+
+	if printKey {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), privLine); err != nil {
+			pubFile.discard()
+			return fmt.Errorf("failed to write the private key to stdout: %w", err)
+		}
+		if err := pubFile.commit(); err != nil {
+			return fmt.Errorf("%w (the new v3 key was already written to stdout; discard it, %s is unchanged)", err, pubKeyPath)
+		}
+		ui.Success("Added a v3 key")
+		ui.KV("Public", pubKeyPath+" (now v3)")
+		ui.KV("Private", "new line written to stdout; add it to where the v1 key lives, keeping the v1 line")
+		printAddNextSteps()
+		return nil
+	}
+
+	// Append: the existing bytes are kept exactly, and the new key goes on a
+	// line of its own even when the file has no trailing newline.
+	updated := bytes.Clone(existing)
+	if len(updated) > 0 && updated[len(updated)-1] != '\n' {
+		updated = append(updated, '\n')
+	}
+	updated = append(updated, privLine+"\n"...)
+	privFile, err := stageFile(privKeyPath, updated, 0600, false)
+	if err != nil {
+		pubFile.discard()
+		return err
+	}
+
+	// Private key first, the reverse of a plain keygen. An extra v3 line
+	// beside the old v1 public key is harmless; a v3 public key without its
+	// private key would make every new value unreadable.
+	if err := privFile.commit(); err != nil {
+		pubFile.discard()
+		return err
+	}
+	if err := pubFile.commit(); err != nil {
+		if rerr := writeFileAtomic(privKeyPath, existing, 0600); rerr != nil {
+			return errors.Join(err, fmt.Errorf("%s now ends with an unused v3 key and could not be restored: %w", privKeyPath, rerr))
+		}
+		return err
+	}
+
+	ui.Success("Added a v3 key")
+	ui.KV("Public", pubKeyPath+" (now v3)")
+	ui.KV("Private", privKeyPath+" (v1 key kept, v3 key appended)")
+	printAddNextSteps()
+	return nil
+}
+
+// refuseSecondV3Key errors if text does not parse as private keys, or already
+// holds a v3 key. Appending to a key file that can't be read would only bury
+// the problem under a new line.
+func refuseSecondV3Key(text, source string) error {
+	keys, err := crypto.ParsePrivateKeys(text)
+	if err != nil {
+		return fmt.Errorf("%s: %w", source, err)
+	}
+	if keys.V3 != nil {
+		return fmt.Errorf("%s already holds a v3 key; only one key per format version is supported", source)
+	}
+	return nil
+}
+
+func printAddNextSteps() {
+	ui.Info("New values are now encrypted as v3. Existing v1 values are unchanged and still decrypt.")
+	ui.Info("Upgrade every reader (CI, deploy images, teammates) before writing the first v3 value: older releases pass v3 ciphertext through as if it were the value.")
+	ui.Info("Re-encrypting does not protect a v1 value already in git history: rotate the credential, then write it with `envisible set`.")
+}
+
 // generateKeypair returns the envisible.pub contents and the private key line
 // for a new keypair in the given format.
 func generateKeypair(format string) (pubFile []byte, privLine string, err error) {
@@ -178,6 +321,7 @@ func restorePublicKey(old []byte, readErr error) error {
 
 func init() {
 	keygenCmd.Flags().StringVar(&keygenFormat, "format", "v3", "key format: v3 (post-quantum hybrid) or v1 (NaCl, readable by releases before v3)")
+	keygenCmd.Flags().BoolVar(&addKey, "add", false, "add a v3 key to a v1 project: append it to the key file (or print it with --print-key) and replace the public key")
 	keygenCmd.Flags().BoolVar(&forceKeygen, "force", false, "replace existing key files (secrets encrypted with the old keypair become undecryptable)")
 	keygenCmd.Flags().BoolVar(&printKey, "print-key", false, "write the private key to stdout instead of a file (refused when stdout is a terminal)")
 	rootCmd.AddCommand(keygenCmd)

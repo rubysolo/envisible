@@ -1,7 +1,7 @@
 # Plan 12 — A post-quantum `v3:` format for local keys
 
 **Kind:** feature, **security** (new wire format)
-**Status:** in progress
+**Status:** done (follow-ups below)
 **Depends on:** [ADR 0002](../adr/0002-no-format-migration-command.md) (no format-migration
 command); 07 (wire-format exemplars, landed)
 
@@ -192,7 +192,7 @@ fixes a real diff-noise bug today, independent of v3.
 ### `check --min-version`
 
 ```
-envisible check --min-version v3 .env config.yaml
+envisible check --min-version v3 .env
 ```
 
 - Reports each marker older than the given version as `file:line:col: v1 marker (minimum
@@ -221,8 +221,9 @@ envisible check --min-version v3 .env config.yaml
    `EncryptAfterEdit`. Separate PR. Test-first: edit one value in a
    three-value file and assert the other two markers are byte-identical afterwards. That
    test fails on today's code.
-2. **Toolchain:** `go 1.26.0` in `go.mod`. *Steps 2–6 (without `--add`) and 8 done; see
-   below for what landed beyond the plan.*
+2. **Toolchain:** `go 1.26.0` in `go.mod`. *Steps 2–9 done: 2–6 (without `--add`), 8 and 9
+   in one PR, then `--add` and step 7 in the next; see below for what landed beyond the
+   plan.*
 3. **`pkg/crypto` (or a new `pkg/crypto/v3`):** `GenerateV3`, `EncryptV3`, `DecryptV3`,
    key encode and decode with the `v3:` prefix. Thin wrappers over `crypto/hpke`.
 4. **`pkg/processor`:** `HPKEEncryptor` and `HPKEDecryptor` (`ErrSkip` on non-`v3:`), plus
@@ -291,6 +292,13 @@ envisible check --min-version v3 .env config.yaml
   projects to upgrade every reader before writing the first v3 value.
 - **`keygen` ends `envisible.key` with a newline**, and a line holding two keys run together
   (`cat old.key new.key` over a file without one) gets its own error.
+- **`keygen --add` refuses more than the plan listed:** a public key that is already v3, a
+  missing `envisible.key` (pointing at `--add --print-key`), a key file that doesn't parse or
+  already holds a v3 key, `ENVISIBLE_KEY` being set without `--print-key` (the appended line
+  would never be read), and `--force` or `--format v1` alongside `--add`. It writes the
+  private key before the public key, the reverse of a plain `keygen`, and restores the key
+  file if the public key can't be written.
+- **`check` takes one file**, as it always has; the plan's multi-file example was wrong.
 - **One key per format version.** Every marker reaches exactly one key, with no trial
   decryption.
 - The v3 exemplar lives in its own `exemplar_v3.env` / `exemplar_v3.key`, generated from

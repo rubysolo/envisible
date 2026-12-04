@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/rubysolo/envisible/pkg/kms"
 	"github.com/rubysolo/envisible/pkg/processor"
@@ -10,6 +12,10 @@ import (
 )
 
 var verify bool
+
+// minVersion is the --min-version flag: report ciphertext markers written in
+// an older format than this one.
+var minVersion string
 
 var checkCmd = &cobra.Command{
 	Use:   "check [file]",
@@ -23,12 +29,22 @@ By default, performs three cheap, offline checks per marker:
 
 With --verify, additionally attempts a full decryption of each marker. For v2
 KMS-backed markers this hits the cloud KMS — once per unique wrapped data key
-— so use it deliberately rather than in tight loops.`,
+— so use it deliberately rather than in tight loops.
+
+With --min-version, also reports every marker written in an older format, so
+CI can track what is left after a project moves to v3. It reads only the
+version prefix and needs no key. Re-encrypting an old value does not protect
+the copy already in git history: rotate the credential, then write it with
+` + "`envisible set`" + `.`,
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		targetFile := filePath
 		if len(args) > 0 {
 			targetFile = args[0]
+		}
+		minVer, err := parseMinVersion(minVersion)
+		if err != nil {
+			return err
 		}
 		content, _, err := readTarget(cmd, targetFile)
 		if err != nil {
@@ -50,6 +66,7 @@ KMS-backed markers this hits the cloud KMS — once per unique wrapped data key
 		unencryptedCount := 0
 		malformedCount := 0
 		verificationFailedCount := 0
+		belowMinCount := 0
 
 		var dec processor.Decryptor
 		if verify {
@@ -78,6 +95,13 @@ KMS-backed markers this hits the cloud KMS — once per unique wrapped data key
 				continue
 			}
 
+			if v := processor.MarkerVersion(m.Raw); minVer > 0 && versionNumber(v) < minVer {
+				line, col := processor.LineCol(content, m.Start)
+				ui.Error("%s:%d:%d: %s marker (minimum is %s): rotate this credential, then write it with `envisible set`",
+					name, line, col, v, minVersion)
+				belowMinCount++
+			}
+
 			if verify {
 				if _, err := dec.DecryptMarker(cmd.Context(), m.Raw); err != nil {
 					ui.Error("Verification failed for %s: %v", fullMatch, err)
@@ -99,6 +123,9 @@ KMS-backed markers this hits the cloud KMS — once per unique wrapped data key
 		if malformedCount > 0 {
 			return fmt.Errorf("found %d malformed markers in %s", malformedCount, name)
 		}
+		if belowMinCount > 0 {
+			return fmt.Errorf("found %d markers older than %s in %s", belowMinCount, minVersion, name)
+		}
 		if verificationFailedCount > 0 {
 			return fmt.Errorf("found %d invalid/corrupt values in %s", verificationFailedCount, name)
 		}
@@ -112,7 +139,28 @@ KMS-backed markers this hits the cloud KMS — once per unique wrapped data key
 	},
 }
 
+// parseMinVersion turns --min-version into a number, 0 when the flag is unset.
+func parseMinVersion(s string) (int, error) {
+	if s == "" {
+		return 0, nil
+	}
+	if n := versionNumber(s); n >= 1 && n <= 3 {
+		return n, nil
+	}
+	return 0, fmt.Errorf("unknown --min-version %q: use v1, v2 or v3", s)
+}
+
+// versionNumber returns N for "vN", or 0.
+func versionNumber(v string) int {
+	n, err := strconv.Atoi(strings.TrimPrefix(v, "v"))
+	if err != nil || !strings.HasPrefix(v, "v") {
+		return 0
+	}
+	return n
+}
+
 func init() {
+	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2 or v3); needs no key")
 	checkCmd.Flags().BoolVarP(&verify, "verify", "v", false, "Verify that values can be decrypted with the current key (hits KMS for v2)")
 	rootCmd.AddCommand(checkCmd)
 }

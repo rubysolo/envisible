@@ -67,7 +67,7 @@ If they're unsure, recommend local for now — migration to KMS later is mechani
 envisible keygen           # writes envisible.pub and envisible.key (v3, post-quantum)
 ```
 
-If `keygen` refuses because `envisible.pub` or `envisible.key` already exists, **stop and ask the user**. The project already has a keypair (or a KMS public key), and existing secrets depend on it. Do not pass `--force` on your own: it replaces the keypair, and anything encrypted with the old one becomes undecryptable.
+If `keygen` refuses because `envisible.pub` or `envisible.key` already exists, **stop and ask the user**. The project already has a keypair (or a KMS public key), and existing secrets depend on it. Do not pass `--force` on your own: it replaces the keypair, and anything encrypted with the old one becomes undecryptable. If the existing keypair is v1 (`envisible.pub` is a bare base64 line) and the user wants v3, the command is `envisible keygen --add`, which keeps the v1 key and adds a v3 one; confirm every reader is upgraded first (see the pitfalls below).
 
 Then:
 
@@ -330,7 +330,7 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
    - KMS mode: *"Run `gcloud auth application-default login` (or equivalent). Confirm decrypt works with `envisible decrypt .env | head`."*
 3. **How to add a new secret**: edit the file, wrap the value in `ENC[plaintext]`, run `envisible encrypt -i <file>`, commit.
 4. **How to edit an existing secret**: `envisible edit <file>` — opens decrypted in `$EDITOR`, re-encrypts on save.
-5. **Rotation**: when, who, and the command (`envisible kms rotate --to <new-resource> file1 file2 ...` for KMS; for local, generate new keys and re-encrypt every file).
+5. **Rotation**: when, who, and the command (`envisible kms rotate --to <new-resource> file1 file2 ...` for KMS; for local keys, rotate each credential at its source and write the new value with `envisible set`; re-encrypting the same values protects nothing already in git history).
 
 ---
 
@@ -353,7 +353,7 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 - **CI can't decrypt** in KMS mode → the runner identity is missing the role. Test locally with `gcloud auth print-access-token` / `aws sts get-caller-identity` to confirm credential plumbing before blaming envisible.
 - **GCP local auth confusion**: `gcloud auth login` and ADC are not the same. If local KMS calls fail, run `gcloud auth application-default login` and retry.
 - **KMS mode without committing `envisible.pub`.** Decryption fails with no obvious error — the resource pointer lives in that file. Commit it.
-- **Mixing formats in one file** (v1 with v2 or v3) works: envisible builds a composite decryptor from every key it finds, and `envisible.key` / `ENVISIBLE_KEY` can hold a v1 and a v3 line together. To move values to the new format, **rotate the credential** and write the new value with `envisible set` — never decrypt and re-encrypt the same values to "upgrade" a file: the old ciphertext stays in git history, so it protects nothing (README, "Re-encrypting does not rotate a secret").
+- **Mixing formats in one file** (v1 with v2 or v3) works: envisible builds a composite decryptor from every key it finds, and `envisible.key` / `ENVISIBLE_KEY` can hold a v1 and a v3 line together. To move a v1 project to v3, run `envisible keygen --add` (or `--add --print-key` when the key lives in a secret store), then **rotate each credential** and write the new value with `envisible set`; `envisible check --min-version v3 <file>` lists what is left — never decrypt and re-encrypt the same values to "upgrade" a file: the old ciphertext stays in git history, so it protects nothing (README, "Re-encrypting does not rotate a secret").
 - **Every reader must be on a v3-aware release before a project writes v3 values.** An older release holding only the v1 key passes a `v3:` marker straight through to `run` as the variable's value. Check with `envisible keygen --help | grep -q -- --format`. Current releases refuse that case in `run`.
 - **Banner mixed with the child's stderr under `envisible run`.** The banner goes to stderr, which is the right place — but if the child also writes structured stderr (e.g., JSON logs another tool parses), the banner will interleave. Pass `-q` to suppress it in that case. (Stdout is clean by default; capturing or piping decrypted values needs no flag.)
 
@@ -367,6 +367,8 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 | Install (Homebrew) | `brew tap rubysolo/tools && brew install envisible` |
 | Generate local keypair | `envisible keygen` |
 | Generate keypair, private key to stdout only (no `envisible.key`) | `envisible keygen --print-key \| <secret-store-put>` |
+| Add a v3 key to a v1 project | `envisible keygen --add` |
+| List markers older than v3 (no key needed) | `envisible check --min-version v3 <file>` |
 | Decrypt with key supplied by value | `ENVISIBLE_KEY=<key line(s)> envisible run -f <envfile> -- <cmd>` |
 | Init from existing KMS key | `envisible kms init --provider {gcp,aws,azure} --resource <ref>` |
 | Provision KMS key | `envisible kms create --provider gcp --project P --location L --keyring R --name K` |

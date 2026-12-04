@@ -161,6 +161,8 @@ Ensure no unencrypted secrets are committed:
 envisible check config.yaml
 ```
 
+`check --min-version v3` also reports every marker written in an older format, with its position, and fails while any remain. It reads only the version prefix, so it needs no key.
+
 ### Providing the private key
 
 Decryption (`decrypt`, `run`, `edit`, `check --verify`) needs the local private key. It can be supplied as a **path** or as **material** — the text `keygen` writes, with surrounding whitespace ignored:
@@ -335,6 +337,23 @@ The suite is pinned by the version prefix: a different suite would be `v4:`, nev
 
 **Existing v1 projects** keep writing v1: the format follows `envisible.pub`. Moving to v3 is done by rotating secrets, not by converting files — see [Re-encrypting does not rotate a secret](#re-encrypting-does-not-rotate-a-secret).
 
+### Moving a v1 project to v3
+
+```bash
+# 0. Upgrade every reader first: CI, deploy images, teammates (see "Older releases").
+# 1. Add a v3 key. The v1 key line is kept as it is, the v3 key is appended to
+#    envisible.key, and envisible.pub becomes the v3 public key. No ciphertext changes.
+envisible keygen --add
+# 2. Rotate secrets on their normal schedule. Each one set from now on is written as v3.
+secret-store get api-token | envisible set .env API_TOKEN -
+# 3. Track what is left. Needs no key; exits non-zero while any v1 value remains.
+envisible check --min-version v3 .env
+```
+
+If the private key lives in `ENVISIBLE_KEY` or a secret store rather than `envisible.key`, run `envisible keygen --add --print-key` instead: it prints only the new `v3:` line, which goes on its own line next to the v1 key wherever that is stored. Every reader needs both lines until the last v1 value has been rotated; after that the v1 line can be deleted.
+
+`--add` is refused when `envisible.pub` is a KMS descriptor: KMS-backed keys have no v3 format yet.
+
 ## Cloud KMS-backed keys
 
 In Cloud KMS mode, the project's asymmetric private key lives in GCP KMS / AWS KMS / Azure Key Vault and never leaves it. Only the public key is downloaded into `envisible.pub` — the file is safe to commit. Decryption (`envisible run`, `envisible decrypt`, `envisible edit`) authenticates to the cloud at runtime using each SDK's default credential chain.
@@ -474,7 +493,7 @@ What this means in practice:
 
 - **Don't `decrypt -i` then `encrypt -i` to "upgrade" a file.** It works mechanically, and envisible can't tell that the values didn't change. You end up with a big diff that looks like a security fix and changes nothing that matters.
 - **"Our repo is private" doesn't change the answer.** Everyone who ever had read access, every old clone and every CI cache already holds the old ciphertext.
-- **Mixed formats in one file are fine.** Rotate secrets on their normal schedule, or fastest-first by sensitivity. Old and new markers decrypt side by side.
+- **Mixed formats in one file are fine.** Rotate secrets on their normal schedule, or fastest-first by sensitivity. Old and new markers decrypt side by side, and `envisible check --min-version v3` lists what is left.
 - **Retiring an old key comes last.** You can destroy an old `envisible.key` or KMS key version once nothing live still needs it, which is after the secrets it protected have been rotated.
 
 `kms rotate` is not an exception. It's for retiring a key that's still trustworthy, not for recovering from one that isn't. The full reasoning, and the alternatives that were rejected, are in [ADR 0002](docs/adr/0002-no-format-migration-command.md).
