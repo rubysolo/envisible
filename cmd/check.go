@@ -59,7 +59,12 @@ the copy already in git history: rotate the credential, then write it with
 		// truncation, just less precisely.
 		v2WrappedSize := 256
 		if info, _, err := kms.LoadPublicKey(pubKeyPath); err == nil && info != nil {
-			v2WrappedSize = info.PubKey.Size()
+			if info.Version() == 4 {
+				info = info.Previous
+			}
+			if info != nil {
+				v2WrappedSize = info.PubKey.Size()
+			}
 		}
 
 		markers, defects := processor.Scan(content)
@@ -74,6 +79,16 @@ the copy already in git history: rotate the credential, then write it with
 			if err != nil {
 				return fmt.Errorf("failed to load key for verification: %w", err)
 			}
+			// Open every well-formed marker concurrently; the loop below
+			// reads the results in file order. Malformed ones are reported
+			// without a KMS call, as before.
+			var wellFormed []processor.Marker
+			for _, m := range markers {
+				if m.Encrypted && processor.StructureCheck(m.Raw, v2WrappedSize) == nil {
+					wellFormed = append(wellFormed, m)
+				}
+			}
+			dec = processor.Prefetch(cmd.Context(), dec, wellFormed)
 		}
 
 		for _, m := range markers {
@@ -144,10 +159,10 @@ func parseMinVersion(s string) (int, error) {
 	if s == "" {
 		return 0, nil
 	}
-	if n := versionNumber(s); n >= 1 && n <= 3 {
+	if n := versionNumber(s); n >= 1 && n <= 4 {
 		return n, nil
 	}
-	return 0, fmt.Errorf("unknown --min-version %q: use v1, v2 or v3", s)
+	return 0, fmt.Errorf("unknown --min-version %q: use v1, v2, v3 or v4", s)
 }
 
 // versionNumber returns N for "vN", or 0.
@@ -160,7 +175,7 @@ func versionNumber(v string) int {
 }
 
 func init() {
-	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2 or v3); needs no key")
+	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2, v3 or v4; v3 passes every post-quantum format); needs no key")
 	checkCmd.Flags().BoolVarP(&verify, "verify", "v", false, "Verify that values can be decrypted with the current key (hits KMS for v2)")
 	rootCmd.AddCommand(checkCmd)
 }

@@ -11,6 +11,7 @@ package kms
 
 import (
 	"context"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -31,16 +32,42 @@ const (
 // the on-disk public-key file.
 type Algorithm string
 
-const RSAOAEPSHA256_2048 Algorithm = "RSA-OAEP-SHA256-2048"
+const (
+	// RSAOAEPSHA256_2048 is the v2 envelope: an RSA-wrapped data key.
+	RSAOAEPSHA256_2048 Algorithm = "RSA-OAEP-SHA256-2048"
+	// MLKEM768 is the v4 format: HPKE with the ML-KEM-768 private key in KMS.
+	MLKEM768 Algorithm = "ML-KEM-768"
+)
 
 // PublicKeyInfo is the everything-needed-to-encrypt descriptor parsed from
 // `envisible.pub`. The fields are also enough to instantiate an Unwrapper, since
 // the provider package only needs Kind + Resource + a context to call the cloud.
+//
+// Exactly one of PubKey (v2, RSA) and KEMKey (v4, ML-KEM-768) is set, matching
+// Alg. Previous is only ever set on a v4 descriptor: the v2 descriptor the
+// project used before, kept so its v2 values still decrypt.
 type PublicKeyInfo struct {
 	Kind     ProviderKind
 	Resource string
 	Alg      Algorithm
 	PubKey   *rsa.PublicKey
+	KEMKey   *mlkem.EncapsulationKey768
+	Previous *PublicKeyInfo
+}
+
+// Version is the envisible.pub descriptor version, and the marker prefix the
+// key writes: 2 for an RSA envelope key, 4 for an ML-KEM key.
+func (i *PublicKeyInfo) Version() int {
+	if i.Alg == MLKEM768 {
+		return 4
+	}
+	return 2
+}
+
+// Decapsulator performs a remote ML-KEM decapsulation: ciphertext in, the
+// 32-byte shared secret out. The private key never leaves the KMS.
+type Decapsulator interface {
+	Decapsulate(ctx context.Context, ciphertext []byte) ([]byte, error)
 }
 
 // Wrapper performs a local RSA-OAEP-SHA-256 wrap of a 32-byte data key.

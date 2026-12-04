@@ -16,11 +16,48 @@ type UnwrapperFactory func(ctx context.Context, info *PublicKeyInfo) (Unwrapper,
 // KMS key that the user has already provisioned.
 type BootstrapFunc func(ctx context.Context, resource string) (*PublicKeyInfo, error)
 
+// DecapsulatorFactory builds a Decapsulator for a v4 (ML-KEM) descriptor.
+type DecapsulatorFactory func(ctx context.Context, info *PublicKeyInfo) (Decapsulator, error)
+
 var (
-	registryMu         sync.RWMutex
-	unwrapperFactories = map[ProviderKind]UnwrapperFactory{}
-	bootstrapFuncs     = map[ProviderKind]BootstrapFunc{}
+	registryMu            sync.RWMutex
+	unwrapperFactories    = map[ProviderKind]UnwrapperFactory{}
+	bootstrapFuncs        = map[ProviderKind]BootstrapFunc{}
+	decapsulatorFactories = map[ProviderKind]DecapsulatorFactory{}
 )
+
+// RegisterDecapsulator records a v4 decapsulator factory for a provider kind.
+// Called from provider package init(); providers without ML-KEM support
+// don't register one.
+func RegisterDecapsulator(kind ProviderKind, f DecapsulatorFactory) {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	decapsulatorFactories[kind] = f
+}
+
+// ReplaceDecapsulator swaps the factory registered for kind and returns the
+// prior one. For tests.
+func ReplaceDecapsulator(kind ProviderKind, f DecapsulatorFactory) DecapsulatorFactory {
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	old := decapsulatorFactories[kind]
+	decapsulatorFactories[kind] = f
+	return old
+}
+
+// OpenDecapsulator returns a Decapsulator for a v4 descriptor.
+func OpenDecapsulator(ctx context.Context, info *PublicKeyInfo) (Decapsulator, error) {
+	if info.Alg != MLKEM768 {
+		return nil, fmt.Errorf("kms: %s key %s is not an ML-KEM key", info.Kind, info.Resource)
+	}
+	registryMu.RLock()
+	f, ok := decapsulatorFactories[info.Kind]
+	registryMu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("kms: provider %q does not support ML-KEM keys", info.Kind)
+	}
+	return f(ctx, info)
+}
 
 // RegisterUnwrapper records a factory for a provider kind. Called from provider
 // package init().
@@ -102,6 +139,9 @@ func ReplaceBootstrap(kind ProviderKind, f BootstrapFunc) BootstrapFunc {
 // configured public key. Wrap is always the stdlib RSA-OAEP implementation;
 // only the unwrap side touches the cloud.
 func OpenProvider(ctx context.Context, info *PublicKeyInfo) (Provider, error) {
+	if info.Version() != 2 {
+		return nil, fmt.Errorf("kms: %s is a version %d key; only v2 keys wrap data keys", info.Resource, info.Version())
+	}
 	unwrapper, err := OpenUnwrapper(ctx, info)
 	if err != nil {
 		return nil, err

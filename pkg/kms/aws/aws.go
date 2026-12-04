@@ -11,6 +11,7 @@ package aws
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
@@ -18,12 +19,14 @@ import (
 	awskms "github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 
+	envcrypto "github.com/rubysolo/envisible/pkg/crypto"
 	"github.com/rubysolo/envisible/pkg/kms"
 )
 
 func init() {
 	kms.RegisterUnwrapper(kms.AWS, newUnwrapper)
 	kms.RegisterBootstrap(kms.AWS, fetchPublicKey)
+	kms.RegisterDecapsulator(kms.AWS, newDecapsulator)
 }
 
 // kmsAPI is the subset of *awskms.Client we depend on. Exposed as an interface
@@ -31,6 +34,7 @@ func init() {
 type kmsAPI interface {
 	Decrypt(ctx context.Context, params *awskms.DecryptInput, optFns ...func(*awskms.Options)) (*awskms.DecryptOutput, error)
 	GetPublicKey(ctx context.Context, params *awskms.GetPublicKeyInput, optFns ...func(*awskms.Options)) (*awskms.GetPublicKeyOutput, error)
+	Decapsulate(ctx context.Context, params *awskms.DecapsulateInput, optFns ...func(*awskms.Options)) (*awskms.DecapsulateOutput, error)
 }
 
 // newKMSClient builds the read-path SDK client. It's a package var rather than
@@ -99,6 +103,37 @@ func (u *unwrapper) Unwrap(ctx context.Context, wrapped []byte) ([]byte, error) 
 	return resp.Plaintext, nil
 }
 
+func newDecapsulator(ctx context.Context, info *kms.PublicKeyInfo) (kms.Decapsulator, error) {
+	client, err := newKMSClient(ctx, info.Resource)
+	if err != nil {
+		return nil, err
+	}
+	return &decapsulator{client: client, resource: info.Resource}, nil
+}
+
+type decapsulator struct {
+	client   kmsAPI
+	resource string
+}
+
+// Decapsulate runs ML-KEM decapsulation in AWS KMS. AWS rejects a bad
+// ciphertext implicitly (a pseudo-random secret, not an error), so a wrong
+// key or tampering shows up later as an AEAD failure.
+func (d *decapsulator) Decapsulate(ctx context.Context, ciphertext []byte) ([]byte, error) {
+	resp, err := d.client.Decapsulate(ctx, &awskms.DecapsulateInput{
+		KeyId:                      awsv2.String(d.resource),
+		EncapsulationAlgorithm:     types.EncapsulationAlgorithmSpecMlKem,
+		SharedSecretCiphertextBlob: ciphertext,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("aws kms: decapsulate: %w", err)
+	}
+	if len(resp.SharedSecret) != 32 {
+		return nil, fmt.Errorf("aws kms: decapsulate returned a %d-byte shared secret, want 32", len(resp.SharedSecret))
+	}
+	return resp.SharedSecret, nil
+}
+
 func fetchPublicKey(ctx context.Context, resource string) (*kms.PublicKeyInfo, error) {
 	client, err := newKMSClient(ctx, resource)
 	if err != nil {
@@ -112,8 +147,12 @@ func fetchPublicKeyWithClient(ctx context.Context, client kmsAPI, resource strin
 	if err != nil {
 		return nil, fmt.Errorf("aws kms: get public key: %w", err)
 	}
-	if resp.KeySpec != types.KeySpecRsa2048 {
-		return nil, fmt.Errorf("aws kms: unsupported key spec %q (expected RSA_2048)", resp.KeySpec)
+	switch resp.KeySpec {
+	case types.KeySpecRsa2048:
+	case types.KeySpecMlKem768:
+		return mlkemPublicKey(resp, resource)
+	default:
+		return nil, fmt.Errorf("aws kms: unsupported key spec %q (expected RSA_2048 or ML_KEM_768)", resp.KeySpec)
 	}
 	if resp.KeyUsage != types.KeyUsageTypeEncryptDecrypt {
 		return nil, fmt.Errorf("aws kms: unsupported key usage %q (expected ENCRYPT_DECRYPT)", resp.KeyUsage)
@@ -130,6 +169,25 @@ func fetchPublicKeyWithClient(ctx context.Context, client kmsAPI, resource strin
 		Resource: resource,
 		Alg:      kms.RSAOAEPSHA256_2048,
 		PubKey:   pub,
+	}, nil
+}
+
+func mlkemPublicKey(resp *awskms.GetPublicKeyOutput, resource string) (*kms.PublicKeyInfo, error) {
+	if resp.KeyUsage != types.KeyUsageTypeEncapsulateDecapsulate {
+		return nil, fmt.Errorf("aws kms: unsupported key usage %q for an ML-KEM key (expected ENCAPSULATE_DECAPSULATE)", resp.KeyUsage)
+	}
+	if !slices.Contains(resp.EncapsulationAlgorithms, types.EncapsulationAlgorithmSpecMlKem) {
+		return nil, fmt.Errorf("aws kms: key does not advertise ML_KEM encapsulation (got %v)", resp.EncapsulationAlgorithms)
+	}
+	pub, err := envcrypto.ParseV4PublicKeySPKI(resp.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("aws kms: %w", err)
+	}
+	return &kms.PublicKeyInfo{
+		Kind:     kms.AWS,
+		Resource: resource,
+		Alg:      kms.MLKEM768,
+		KEMKey:   pub,
 	}, nil
 }
 

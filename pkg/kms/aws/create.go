@@ -9,6 +9,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	awskms "github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+
+	"github.com/rubysolo/envisible/pkg/kms"
 )
 
 // CreateKeyParams holds the AWS-specific fields needed to provision a new key.
@@ -17,6 +19,9 @@ import (
 type CreateKeyParams struct {
 	Region string
 	Alias  string
+	// Algorithm is kms.RSAOAEPSHA256_2048 (the default, a v2 key) or
+	// kms.MLKEM768 (a v4 key).
+	Algorithm kms.Algorithm
 }
 
 // creatorAPI is the slice of *awskms.Client that CreateKey uses. Distinct from
@@ -52,11 +57,21 @@ func CreateKey(ctx context.Context, p CreateKeyParams) (string, error) {
 }
 
 func createKeyWithClient(ctx context.Context, client creatorAPI, p CreateKeyParams) (string, error) {
-	resp, err := client.CreateKey(ctx, &awskms.CreateKeyInput{
+	in := &awskms.CreateKeyInput{
 		KeySpec:     types.KeySpecRsa2048,
 		KeyUsage:    types.KeyUsageTypeEncryptDecrypt,
 		Description: awsv2.String("envisible asymmetric envelope key"),
-	})
+	}
+	switch p.Algorithm {
+	case "", kms.RSAOAEPSHA256_2048:
+	case kms.MLKEM768:
+		in.KeySpec = types.KeySpecMlKem768
+		in.KeyUsage = types.KeyUsageTypeEncapsulateDecapsulate
+		in.Description = awsv2.String("envisible ML-KEM-768 key (v4)")
+	default:
+		return "", fmt.Errorf("aws kms: unsupported algorithm %q", p.Algorithm)
+	}
+	resp, err := client.CreateKey(ctx, in)
 	if err != nil {
 		return "", fmt.Errorf("aws kms: create key: %w", err)
 	}

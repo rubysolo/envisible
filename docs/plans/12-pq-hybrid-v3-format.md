@@ -306,11 +306,7 @@ envisible check --min-version v3 .env
 
 ## Follow-ups
 
-- **KMS-backed v3.** AWS KMS has supported ML-KEM since 2026-10 and can encapsulate locally
-  against the public key, so "encrypt with the public key alone" can survive. Google Cloud
-  KMS's ML-KEM support appears to still be in Preview, and Azure Key Vault support is
-  unknown. Open questions: pure ML-KEM-768 or 1024 inside an HSM, or a hybrid that also
-  needs a classical KMS key agreement (two KMS calls per value). Write it as a separate plan
-  once a provider other than AWS is generally available, or sooner if an AWS user asks.
+- **KMS-backed post-quantum keys.** Done as `v4:` in [plan 13](13-kms-v4-format.md): pure
+  ML-KEM-768 on AWS and Google Cloud KMS.
 - **Pre-commit hook default.** Whether `envisible git install-hook` should write
   `--min-version` for projects whose `envisible.pub` is v3, so new legacy markers can't land.

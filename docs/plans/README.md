@@ -20,6 +20,7 @@ root stays the high-level roadmap; these are the detailed designs behind individ
 | 10 | [CLI contract tests](10-cli-contract-tests.md) | Test hardening — stream split, env/flag resolution, `check`/hook failure paths | — |
 | 11 | [Test-suite hygiene](11-test-suite-hygiene.md) | Test hardening — tests that pass by returning early, leaked flag state | 10 |
 | 12 | [Post-quantum `v3:` format for local keys](12-pq-hybrid-v3-format.md) | **Security feature** — hybrid ML-KEM-768 + X25519 via `crypto/hpke`; `edit` keeps unchanged ciphertext; `check --min-version` | ADR 0002, 07 |
+| 13 | [Post-quantum `v4:` format for KMS keys](13-kms-v4-format.md) | **Security feature** — ML-KEM-768 in AWS KMS and Google Cloud KMS via `crypto/hpke`; `kms init --add` | 12, ADR 0002 |
 
 ## Suggested landing order
 

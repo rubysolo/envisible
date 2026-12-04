@@ -152,7 +152,7 @@ func keygenAdd(cmd *cobra.Command) error {
 	case crypto.IsV3PublicKeyFile(pubData):
 		return fmt.Errorf("%s is already a v3 public key; there is nothing to add", pubKeyPath)
 	case len(bytes.TrimSpace(pubData)) > 0 && bytes.TrimSpace(pubData)[0] == '{':
-		return fmt.Errorf("%s is a KMS key descriptor: --add only applies to local v1 keys. KMS-backed v3 is not supported yet (see the follow-ups in docs/plans/12-pq-hybrid-v3-format.md)", pubKeyPath)
+		return fmt.Errorf("%s is a KMS key descriptor: `keygen --add` only applies to local v1 keys. For a post-quantum KMS key, use `envisible kms init --add` (or `kms create --add --algorithm ml-kem-768`)", pubKeyPath)
 	}
 	if _, err := crypto.DecodeKey(string(bytes.TrimSpace(pubData))); err != nil {
 		return fmt.Errorf("%s is not a v1 public key: %w", pubKeyPath, err)

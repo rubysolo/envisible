@@ -17,6 +17,8 @@ every file ever committed.
 | `exemplar_v2_rsa.pem` | the RSA-2048 private key (PKCS#8) the v2 data key is wrapped to; it stands in for a cloud KMS key |
 | `exemplar_v3.env` | one `v3:` marker written by the first v3 encoder, commit e97e8b9 (kept in its own file so the v1/v2 tests above are untouched) |
 | `exemplar_v3.key` | the v3 private key line (`v3:` + base64 32-byte X-Wing seed) the v3 marker is sealed to |
+| `exemplar_v4.env` | one `v4:` marker written by the first v4 encoder, commit ad47b7a |
+| `exemplar_v4.key` | base64 of the 64-byte ML-KEM-768 seed the v4 marker is sealed to. In real use this key lives in AWS or Google Cloud KMS; here it stands in for the KMS so the test can decapsulate locally |
 
 The keys are test-only. They were generated for this directory, have never
 protected anything, and are the only `*.key` / `*.pem` / `*.env` files exempted
@@ -29,18 +31,19 @@ byte-identical from `v0.0.1` through `v0.0.7`, so a second v1 exemplar would be
 the same evidence twice. Each one comes from the **first release that wrote that
 format**, which makes it evidence about files in the wild rather than a
 restatement of today's code. Regenerating one with the current tree would
-destroy exactly that property. The `v3:` exemplar was added with the format
-itself; the v1 and v2 exemplars were left alone.
+destroy exactly that property. The `v3:` and `v4:` exemplars were added with their formats
+themselves; the v1 and v2 exemplars were left alone.
 
 ## Plaintexts
 
-All three values carry a NUL, multi-byte UTF-8, a `]`, a `[` and a newline, so
+All four values carry a NUL, multi-byte UTF-8, a `]`, a `[` and a newline, so
 decrypting them also exercises today's output escaping. As Go string literals:
 
 ```go
 "v1 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
 "v2 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
 "v3 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
+"v4 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
 ```
 
 ## How they were produced
@@ -216,6 +219,49 @@ func main() {
 ```
 
 The marker inner went into `exemplar_v3.env` as `EXEMPLAR_V3=ENC[<inner>]`,
+unchanged. Built with go1.27.1.
+
+### v4, from ad47b7a
+
+Like v3, introduced on a branch: `git archive ad47b7a | tar -x -C ../src`, the
+same `go.mod` as for v3, then:
+
+```go
+// Generates the v4 exemplar with the first v4 encoder (envisible ad47b7a).
+package main
+
+import (
+	"crypto/mlkem"
+	"encoding/base64"
+	"fmt"
+	"os"
+
+	"github.com/rubysolo/envisible/pkg/processor"
+)
+
+const plaintext = "v4 exemplar: nul=\x00 utf8=héllo-日本語 bracket=a]b[c\nsecond line"
+
+func main() {
+	// Stands in for the KMS key: the 64-byte ML-KEM-768 seed, so the test
+	// can decapsulate locally.
+	k, err := mlkem.GenerateKey768()
+	if err != nil {
+		panic(err)
+	}
+	seed := base64.StdEncoding.EncodeToString(k.Bytes())
+	if err := os.WriteFile("exemplar_v4.key", []byte(seed+"\n"), 0o600); err != nil {
+		panic(err)
+	}
+	inner, err := processor.KEMEncryptor{PublicKey: k.EncapsulationKey()}.EncryptValue([]byte(plaintext))
+	if err != nil {
+		panic(err)
+	}
+	// EncryptValue already returns the full marker inner, "v4:" included.
+	fmt.Println(inner)
+}
+```
+
+The marker inner went into `exemplar_v4.env` as `EXEMPLAR_V4=ENC[<inner>]`,
 unchanged. Built with go1.27.1.
 
 ## One-time cross-check against `v0.0.7`

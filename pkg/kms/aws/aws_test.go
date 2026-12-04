@@ -1,19 +1,25 @@
 package aws
 
 import (
+	"bytes"
 	"context"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"os"
 	"strings"
 	"testing"
 
+	awsv2 "github.com/aws/aws-sdk-go-v2/aws"
 	awskms "github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
 
+	envcrypto "github.com/rubysolo/envisible/pkg/crypto"
 	"github.com/rubysolo/envisible/pkg/kms"
 )
 
@@ -35,12 +41,68 @@ type fakeKMSAPI struct {
 
 	// lastGetPublicKeyInput is the most recent GetPublicKey request.
 	lastGetPublicKeyInput *awskms.GetPublicKeyInput
+
+	// mlkem, when set, makes the fake an ML-KEM-768 key: GetPublicKey
+	// returns its SPKI and Decapsulate uses it.
+	mlkem          *mlkem.DecapsulationKey768
+	encapAlgs      []types.EncapsulationAlgorithmSpec
+	decapErr       error
+	lastDecapInput *awskms.DecapsulateInput
+}
+
+func (f *fakeKMSAPI) Decapsulate(_ context.Context, in *awskms.DecapsulateInput, _ ...func(*awskms.Options)) (*awskms.DecapsulateOutput, error) {
+	f.lastDecapInput = in
+	if f.decapErr != nil {
+		return nil, f.decapErr
+	}
+	ss, err := f.mlkem.Decapsulate(in.SharedSecretCiphertextBlob)
+	if err != nil {
+		return nil, &types.InvalidCiphertextException{Message: awsv2.String(err.Error())}
+	}
+	return &awskms.DecapsulateOutput{SharedSecret: ss}, nil
+}
+
+// mlkemSPKIBytes encodes an ML-KEM-768 public key the way AWS returns it.
+func mlkemSPKIBytes(k *mlkem.EncapsulationKey768) []byte {
+	der, err := asn1.Marshal(struct {
+		Algorithm pkix.AlgorithmIdentifier
+		PublicKey asn1.BitString
+	}{
+		pkix.AlgorithmIdentifier{Algorithm: asn1.ObjectIdentifier{2, 16, 840, 1, 101, 3, 4, 4, 2}},
+		asn1.BitString{Bytes: k.Bytes(), BitLength: 8 * len(k.Bytes())},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return der
+}
+
+func newFakeMLKEMAPI(t *testing.T) *fakeKMSAPI {
+	t.Helper()
+	k, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fakeKMSAPI{
+		mlkem:     k,
+		keySpec:   types.KeySpecMlKem768,
+		keyUsage:  types.KeyUsageTypeEncapsulateDecapsulate,
+		encapAlgs: []types.EncapsulationAlgorithmSpec{types.EncapsulationAlgorithmSpecMlKem},
+	}
 }
 
 func (f *fakeKMSAPI) GetPublicKey(_ context.Context, in *awskms.GetPublicKeyInput, _ ...func(*awskms.Options)) (*awskms.GetPublicKeyOutput, error) {
 	f.lastGetPublicKeyInput = in
 	if f.getPubKeyErr != nil {
 		return nil, f.getPubKeyErr
+	}
+	if f.mlkem != nil {
+		return &awskms.GetPublicKeyOutput{
+			PublicKey:               mlkemSPKIBytes(f.mlkem.EncapsulationKey()),
+			KeySpec:                 f.keySpec,
+			KeyUsage:                f.keyUsage,
+			EncapsulationAlgorithms: f.encapAlgs,
+		}, nil
 	}
 	der, err := x509.MarshalPKIXPublicKey(&f.priv.PublicKey)
 	if err != nil {
@@ -406,5 +468,72 @@ func TestNewKMSClientNoRegionAnywhere(t *testing.T) {
 	}
 	if _, err := fetchPublicKey(context.Background(), resource); err == nil || err.Error() != want {
 		t.Errorf("fetchPublicKey error = %v, want %q", err, want)
+	}
+}
+
+func TestFetchPublicKeyMLKEM768(t *testing.T) {
+	api := newFakeMLKEMAPI(t)
+	info, err := fetchPublicKeyWithClient(context.Background(), api, "arn:aws:kms:us-east-1:1:key/k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Alg != kms.MLKEM768 || info.Version() != 4 || info.PubKey != nil {
+		t.Fatalf("info = %+v, want an ML-KEM-768 (v4) key", info)
+	}
+	if !bytes.Equal(info.KEMKey.Bytes(), api.mlkem.EncapsulationKey().Bytes()) {
+		t.Error("public key does not match the fake's")
+	}
+}
+
+func TestFetchPublicKeyMLKEMRejections(t *testing.T) {
+	for name, mutate := range map[string]func(*fakeKMSAPI){
+		"wrong usage":      func(f *fakeKMSAPI) { f.keyUsage = types.KeyUsageTypeEncryptDecrypt },
+		"no ML_KEM":        func(f *fakeKMSAPI) { f.encapAlgs = nil },
+		"ML_KEM_1024 spec": func(f *fakeKMSAPI) { f.keySpec = types.KeySpecMlKem1024 },
+	} {
+		api := newFakeMLKEMAPI(t)
+		mutate(api)
+		if _, err := fetchPublicKeyWithClient(context.Background(), api, "k"); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+// End to end through the real v4 format: seal locally to the fetched public
+// key, open through the AWS decapsulator.
+func TestDecapsulatorRoundTrip(t *testing.T) {
+	api := newFakeMLKEMAPI(t)
+	resource := "arn:aws:kms:us-east-1:1:key/k"
+	info, err := fetchPublicKeyWithClient(context.Background(), api, resource)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := envcrypto.SealV4(info.KEMKey, []byte("hunter2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &decapsulator{client: api, resource: resource}
+	ss, err := d.Decapsulate(context.Background(), blob[:envcrypto.V4EncSize])
+	if err != nil || len(ss) != 32 {
+		t.Fatalf("Decapsulate = %d bytes, %v", len(ss), err)
+	}
+	in := api.lastDecapInput
+	if *in.KeyId != resource || in.EncapsulationAlgorithm != types.EncapsulationAlgorithmSpecMlKem {
+		t.Errorf("Decapsulate input = KeyId %q, algorithm %q", *in.KeyId, in.EncapsulationAlgorithm)
+	}
+
+	api.decapErr = errors.New("AccessDeniedException: not authorized to perform kms:Decapsulate")
+	if _, err := d.Decapsulate(context.Background(), blob[:envcrypto.V4EncSize]); err == nil || !strings.Contains(err.Error(), "kms:Decapsulate") {
+		t.Errorf("err = %v, want the AWS error", err)
+	}
+}
+
+func TestInitRegistersAWSDecapsulator(t *testing.T) {
+	info := &kms.PublicKeyInfo{Kind: kms.AWS, Resource: "arn:aws:kms:us-east-1:1:key/k", Alg: kms.MLKEM768}
+	orig := newKMSClient
+	newKMSClient = func(context.Context, string) (kmsAPI, error) { return newFakeMLKEMAPI(t), nil }
+	t.Cleanup(func() { newKMSClient = orig })
+	if _, err := kms.OpenDecapsulator(context.Background(), info); err != nil {
+		t.Errorf("OpenDecapsulator(aws): %v", err)
 	}
 }

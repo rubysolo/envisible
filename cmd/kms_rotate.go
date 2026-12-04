@@ -55,6 +55,9 @@ Examples:
 		if oldInfo == nil {
 			return fmt.Errorf("%s is a legacy v1 NaCl key; `kms rotate` only applies to v2 KMS-backed keys", pubKeyPath)
 		}
+		if oldInfo.Version() != 2 {
+			return fmt.Errorf("%s is a v4 ML-KEM key; `kms rotate` only re-wraps v2 data keys. A v4 value has no separate data key to re-wrap: to retire a v4 key, rotate each secret and write it with `envisible set`", pubKeyPath)
+		}
 
 		// 2. Open an unwrapper for the OLD key. Requires decrypt permission on
 		// the old resource — that's the whole point of rotation.
@@ -68,6 +71,9 @@ Examples:
 		newInfo, err := kms.BootstrapPublicKey(cmd.Context(), oldInfo.Kind, kmsRotateTo)
 		if err != nil {
 			return fmt.Errorf("failed to fetch new public key: %w", err)
+		}
+		if newInfo.Version() != 2 {
+			return fmt.Errorf("%s is an ML-KEM key: `kms rotate` moves v2 values to another RSA key only. To start writing v4 values, run `envisible kms init --add --provider %s --resource %s`", kmsRotateTo, oldInfo.Kind, kmsRotateTo)
 		}
 		newWrapper := kms.NewRSAWrapper(newInfo.PubKey)
 

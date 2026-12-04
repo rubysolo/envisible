@@ -8,6 +8,8 @@ import (
 
 	awskms "github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/aws/aws-sdk-go-v2/service/kms/types"
+
+	"github.com/rubysolo/envisible/pkg/kms"
 )
 
 type fakeCreatorAPI struct {
@@ -144,5 +146,18 @@ func TestCreateKeyClientConstructionError(t *testing.T) {
 
 	if _, err := CreateKey(context.Background(), CreateKeyParams{}); err == nil {
 		t.Error("expected client-construction error")
+	}
+}
+
+func TestCreateKeyMLKEM768(t *testing.T) {
+	api := newFakeCreator("arn:aws:kms:us-east-1:1:key/k")
+	if _, err := createKeyWithClient(context.Background(), api, CreateKeyParams{Algorithm: kms.MLKEM768}); err != nil {
+		t.Fatal(err)
+	}
+	if api.createInput.KeySpec != types.KeySpecMlKem768 || api.createInput.KeyUsage != types.KeyUsageTypeEncapsulateDecapsulate {
+		t.Errorf("CreateKey input = %s / %s, want ML_KEM_768 / ENCAPSULATE_DECAPSULATE", api.createInput.KeySpec, api.createInput.KeyUsage)
+	}
+	if _, err := createKeyWithClient(context.Background(), newFakeCreator("x"), CreateKeyParams{Algorithm: "ML-KEM-1024"}); err == nil {
+		t.Error("an unknown algorithm was accepted")
 	}
 }

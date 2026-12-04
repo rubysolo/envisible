@@ -13,10 +13,10 @@ This skill walks the agent through a clean setup. Do not skip discovery — half
 
 ## Mental model
 
-- **Markers**: anywhere in a text file, `ENC[plaintext]` marks a value to encrypt. After encryption, it becomes `ENC[v3:base64...]` (local keypair, post-quantum hybrid, the default), `ENC[v1:base64...]` (older local NaCl keypair) or `ENC[v2:base64...]` (cloud KMS envelope). A v3 marker is about 1.5 KB of base64 even for a short secret; that's expected. Surrounding text is preserved, so partial-value encryption works: `postgres://user:ENC[v3:...]@host/db`.
+- **Markers**: anywhere in a text file, `ENC[plaintext]` marks a value to encrypt. After encryption, it becomes `ENC[v3:base64...]` (local keypair, post-quantum hybrid, the default), `ENC[v1:base64...]` (older local NaCl keypair), `ENC[v2:base64...]` (cloud KMS, RSA key) or `ENC[v4:base64...]` (cloud KMS, post-quantum ML-KEM-768 key; AWS and Google only). A v3 marker is about 1.5 KB of base64 even for a short secret; that's expected. Surrounding text is preserved, so partial-value encryption works: `postgres://user:ENC[v3:...]@host/db`.
 - **Two key modes** — pick one per project:
   - **Local keypair** — `envisible.pub` (commit) + `envisible.key` (NEVER commit). `keygen` makes a post-quantum v3 keypair; `--format v1` makes the older NaCl one. Anyone with the private key can decrypt. Zero infra, no network at runtime.
-  - **Cloud KMS** (GCP / AWS / Azure) — `envisible.pub` carries both the public key and a resource pointer. The private half stays in KMS. Decrypt-time calls `Decrypt` via the cloud SDK's default credential chain. **Commit `envisible.pub`.**
+  - **Cloud KMS** (GCP / AWS / Azure) — `envisible.pub` carries both the public key and a resource pointer. The private half stays in KMS. Decrypt-time calls `Decrypt` (RSA key) or `Decapsulate` (ML-KEM key) via the cloud SDK's default credential chain. For a new AWS or Google project, prefer an ML-KEM key (`envisible kms create --algorithm ml-kem-768 ...`): its values are post-quantum. Google's ML-KEM is in Preview and software-only; tell the user before choosing it. **Commit `envisible.pub`.**
 - **Encryption needs only the public key**; decryption needs the private key (local mode) or KMS access (cloud mode). Plan key distribution accordingly.
 
 ---
@@ -46,7 +46,7 @@ Before changing anything, run these in parallel:
 4. **Check `.gitignore`** for `envisible.key`, `*.key`, `.env`. Note what's already protected.
 5. **Read `package.json` / `Makefile` / `Procfile` / `docker-compose.yml` / CI workflow files** — these are where the runtime command lives, and they're what you'll wrap with `envisible run`.
 
-Report findings to the user with a short table: which files have secrets, which are gitignored, what's already encrypted (look for `ENC[v1:`, `ENC[v2:` or `ENC[v3:`). **Do not auto-encrypt without confirmation.**
+Report findings to the user with a short table: which files have secrets, which are gitignored, what's already encrypted (look for `ENC[v1:`, `ENC[v2:`, `ENC[v3:` or `ENC[v4:`). **Do not auto-encrypt without confirmation.**
 
 ---
 
@@ -129,7 +129,7 @@ to create and IAM-bind the KMS key and use `envisible kms init` only to material
 Avoid mixing `envisible kms create` with Terraform-managed infrastructure long-term.
 
 Then:
-1. **Commit `envisible.pub`** — required at decrypt time in v2 mode (it carries the KMS pointer). This is non-negotiable; the file is safe.
+1. **Commit `envisible.pub`** — required at decrypt time in KMS mode (v2 and v4) (it carries the KMS pointer). This is non-negotiable; the file is safe.
 2. **Wire runtime correctly for Docker/Cloud Run KMS mode**:
   - Commit `envisible.pub` into the image/repo.
   - Do not inject `envisible.key` or `ENVISIBLE_KEY`.
@@ -138,8 +138,8 @@ Then:
   - Ensure the runtime identity can decrypt.
 3. **Verify IAM/roles** for every identity that needs to decrypt (dev laptops, CI, production):
   - For deployed containers, the critical identity is the runtime identity (for example, the Cloud Run service account), not only the CI/deploy identity.
-  - GCP: `roles/cloudkms.cryptoKeyDecrypter` on the crypto key
-   - AWS: `kms:Decrypt` (and `kms:GetPublicKey` for `kms init`)
+  - GCP: `roles/cloudkms.cryptoKeyDecrypter` on the crypto key (RSA), or `roles/cloudkms.decapsulator` (ML-KEM)
+   - AWS: `kms:Decrypt` (RSA) or `kms:Decapsulate` (ML-KEM), and `kms:GetPublicKey` for `kms init`
    - Azure: `keys/decrypt` (and `keys/get` for init)
 4. **Note on GCP IAM scope**: `envisible.pub` may reference a specific `cryptoKeyVersion`, but IAM bindings are typically granted on the parent `cryptoKey` resource.
 5. **Do not add `envisible.key` to `.gitignore` for any special reason** — it shouldn't exist in KMS mode. If it does, delete it.
@@ -167,7 +167,7 @@ For each plaintext secret the user confirmed in Step 1:
    envisible encrypt -i .env
    ```
 
-3. **Verify** — grep the file for `ENC[..]` markers and confirm everything is encrypted; the file should no longer contain plaintext. Also run `envisible check path/to/file` — it exits non-zero if any `ENC[...]` marker is still unencrypted (i.e. doesn't start with `v1:`, `v2:` or `v3:`).
+3. **Verify** — grep the file for `ENC[..]` markers and confirm everything is encrypted; the file should no longer contain plaintext. Also run `envisible check path/to/file` — it exits non-zero if any `ENC[...]` marker is still unencrypted (i.e. doesn't start with `v1:`, `v2:`, `v3:` or `v4:`).
 
 4. **Test round-trip**:
    ```bash
@@ -330,7 +330,7 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
    - KMS mode: *"Run `gcloud auth application-default login` (or equivalent). Confirm decrypt works with `envisible decrypt .env | head`."*
 3. **How to add a new secret**: edit the file, wrap the value in `ENC[plaintext]`, run `envisible encrypt -i <file>`, commit.
 4. **How to edit an existing secret**: `envisible edit <file>` — opens decrypted in `$EDITOR`, re-encrypts on save.
-5. **Rotation**: when, who, and the command (`envisible kms rotate --to <new-resource> file1 file2 ...` for KMS; for local keys, rotate each credential at its source and write the new value with `envisible set`; re-encrypting the same values protects nothing already in git history).
+5. **Rotation**: when, who, and the command (`envisible kms rotate --to <new-resource> file1 file2 ...` for a v2 KMS key; for a v4 (ML-KEM) key and for local keys, rotate each credential at its source and write the new value with `envisible set`; re-encrypting the same values protects nothing already in git history).
 
 ---
 
@@ -354,6 +354,7 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 - **GCP local auth confusion**: `gcloud auth login` and ADC are not the same. If local KMS calls fail, run `gcloud auth application-default login` and retry.
 - **KMS mode without committing `envisible.pub`.** Decryption fails with no obvious error — the resource pointer lives in that file. Commit it.
 - **Mixing formats in one file** (v1 with v2 or v3) works: envisible builds a composite decryptor from every key it finds, and `envisible.key` / `ENVISIBLE_KEY` can hold a v1 and a v3 line together. To move a v1 project to v3, run `envisible keygen --add` (or `--add --print-key` when the key lives in a secret store), then **rotate each credential** and write the new value with `envisible set`; `envisible check --min-version v3 <file>` lists what is left — never decrypt and re-encrypt the same values to "upgrade" a file: the old ciphertext stays in git history, so it protects nothing (README, "Re-encrypting does not rotate a secret").
+- **Moving a v2 KMS project to v4**: `envisible kms init --add --provider <p> --resource <ml-kem-key>` keeps the v2 key for decryption; then rotate each secret with `envisible set`, and `envisible check --min-version v3 <file>` lists what is left (v3 is the post-quantum threshold and passes v4 too). Without `--add`, envisible refuses to replace the v2 key. Never pass anything that discards the v2 key on your own.
 - **Every reader must be on a v3-aware release before a project writes v3 values.** An older release holding only the v1 key passes a `v3:` marker straight through to `run` as the variable's value. Check with `envisible keygen --help | grep -q -- --format`. Current releases refuse that case in `run`.
 - **Banner mixed with the child's stderr under `envisible run`.** The banner goes to stderr, which is the right place — but if the child also writes structured stderr (e.g., JSON logs another tool parses), the banner will interleave. Pass `-q` to suppress it in that case. (Stdout is clean by default; capturing or piping decrypted values needs no flag.)
 
@@ -372,6 +373,8 @@ Add a short section to the project README (or a `SECRETS.md`) covering:
 | Decrypt with key supplied by value | `ENVISIBLE_KEY=<key line(s)> envisible run -f <envfile> -- <cmd>` |
 | Init from existing KMS key | `envisible kms init --provider {gcp,aws,azure} --resource <ref>` |
 | Provision KMS key | `envisible kms create --provider gcp --project P --location L --keyring R --name K` |
+| Provision post-quantum KMS key (AWS, Google) | `envisible kms create --provider aws --algorithm ml-kem-768` |
+| Add an ML-KEM key to a v2 KMS project | `envisible kms init --add --provider aws --resource <ml-kem-key-arn>` |
 | Encrypt in place | `envisible encrypt -i <file>` |
 | Decrypt to stdout | `envisible decrypt <file>` |
 | Decrypt to stdout, no markers | `envisible decrypt --strip <file>` |

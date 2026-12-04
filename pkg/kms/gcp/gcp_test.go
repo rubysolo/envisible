@@ -1,7 +1,9 @@
 package gcp
 
 import (
+	"bytes"
 	"context"
+	"crypto/mlkem"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -16,6 +18,7 @@ import (
 	"github.com/googleapis/gax-go/v2"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
+	envcrypto "github.com/rubysolo/envisible/pkg/crypto"
 	"github.com/rubysolo/envisible/pkg/kms"
 )
 
@@ -37,12 +40,70 @@ type fakeKMSClient struct {
 	lastDecryptName      string
 
 	closeCalled bool
+
+	// mlkem, when set, makes the fake an ML_KEM_768 key version.
+	mlkem              *mlkem.DecapsulationKey768
+	lastPubKeyFormats  []kmspb.PublicKey_PublicKeyFormat
+	lastDecapReq       *kmspb.DecapsulateRequest
+	decapErr           error
+	skipVerifyCRC      bool
+	corruptSecretCRC   bool
+	corruptMLKEMKeyCRC bool
+}
+
+func (f *fakeKMSClient) Decapsulate(_ context.Context, req *kmspb.DecapsulateRequest, _ ...gax.CallOption) (*kmspb.DecapsulateResponse, error) {
+	f.lastDecapReq = req
+	if f.decapErr != nil {
+		return nil, f.decapErr
+	}
+	ss, err := f.mlkem.Decapsulate(req.GetCiphertext())
+	if err != nil {
+		return nil, err
+	}
+	crc := int64(crc32.Checksum(ss, crc32cTable))
+	if f.corruptSecretCRC {
+		crc++
+	}
+	verified := !f.skipVerifyCRC && req.GetCiphertextCrc32C().GetValue() == int64(crc32.Checksum(req.GetCiphertext(), crc32cTable))
+	return &kmspb.DecapsulateResponse{
+		Name:                     req.GetName(),
+		SharedSecret:             ss,
+		SharedSecretCrc32C:       &crc,
+		VerifiedCiphertextCrc32C: verified,
+	}, nil
+}
+
+func newFakeMLKEMClient(t *testing.T) *fakeKMSClient {
+	t.Helper()
+	k, err := mlkem.GenerateKey768()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &fakeKMSClient{mlkem: k, algorithm: kmspb.CryptoKeyVersion_ML_KEM_768}
 }
 
 func (f *fakeKMSClient) GetPublicKey(_ context.Context, req *kmspb.GetPublicKeyRequest, _ ...gax.CallOption) (*kmspb.PublicKey, error) {
 	f.lastGetPublicKeyName = req.GetName()
+	f.lastPubKeyFormats = append(f.lastPubKeyFormats, req.GetPublicKeyFormat())
 	if f.getPubKeyErr != nil {
 		return nil, f.getPubKeyErr
+	}
+	if f.mlkem != nil {
+		// Like the live API, the default request answers in PEM and names
+		// the algorithm; NIST_PQC answers with the raw key.
+		resp := &kmspb.PublicKey{Algorithm: f.algorithm, Name: req.GetName()}
+		raw := f.mlkem.EncapsulationKey().Bytes()
+		if req.GetPublicKeyFormat() == kmspb.PublicKey_NIST_PQC {
+			crc := int64(crc32.Checksum(raw, crc32cTable))
+			if f.corruptMLKEMKeyCRC {
+				crc++
+			}
+			resp.PublicKey = &kmspb.ChecksummedData{Data: raw, Crc32CChecksum: wrapperspb.Int64(crc)}
+			resp.PublicKeyFormat = kmspb.PublicKey_NIST_PQC
+		} else {
+			resp.Pem = "-----BEGIN PUBLIC KEY-----\n(ML-KEM SPKI elided)\n-----END PUBLIC KEY-----\n"
+		}
+		return resp, nil
 	}
 	der, err := x509.MarshalPKIXPublicKey(&f.priv.PublicKey)
 	if err != nil {
@@ -289,5 +350,63 @@ func TestUnwrapperPropagatesAPIError(t *testing.T) {
 	_, err := u.Unwrap(context.Background(), []byte("anything"))
 	if err == nil || !strings.Contains(err.Error(), "NOT_FOUND") {
 		t.Errorf("expected API error, got %v", err)
+	}
+}
+
+func TestFetchPublicKeyMLKEM768(t *testing.T) {
+	client := newFakeMLKEMClient(t)
+	name := "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
+	info, err := fetchPublicKeyWithClient(context.Background(), client, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Alg != kms.MLKEM768 || info.Version() != 4 || info.Resource != name {
+		t.Fatalf("info = %+v, want an ML-KEM-768 (v4) key", info)
+	}
+	if !bytes.Equal(info.KEMKey.Bytes(), client.mlkem.EncapsulationKey().Bytes()) {
+		t.Error("public key does not match the fake's")
+	}
+	if got := client.lastPubKeyFormats; len(got) != 2 || got[1] != kmspb.PublicKey_NIST_PQC {
+		t.Errorf("GetPublicKey formats = %v, want the default then NIST_PQC", got)
+	}
+}
+
+func TestFetchPublicKeyMLKEMDetectsCRCMismatch(t *testing.T) {
+	client := newFakeMLKEMClient(t)
+	client.corruptMLKEMKeyCRC = true
+	if _, err := fetchPublicKeyWithClient(context.Background(), client, "v"); err == nil || !strings.Contains(err.Error(), "CRC32C") {
+		t.Errorf("err = %v, want a CRC32C mismatch", err)
+	}
+}
+
+func TestDecapsulatorRoundTripAndChecks(t *testing.T) {
+	client := newFakeMLKEMClient(t)
+	name := "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
+	blob, err := envcrypto.SealV4(client.mlkem.EncapsulationKey(), []byte("hunter2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ct := blob[:envcrypto.V4EncSize]
+	d := &decapsulator{client: client, resource: name}
+
+	ss, err := d.Decapsulate(context.Background(), ct)
+	if err != nil || len(ss) != 32 {
+		t.Fatalf("Decapsulate = %d bytes, %v", len(ss), err)
+	}
+	if client.lastDecapReq.GetName() != name || client.lastDecapReq.GetCiphertextCrc32C() == nil {
+		t.Errorf("request = %v, want the version name and a ciphertext CRC32C", client.lastDecapReq)
+	}
+
+	client.corruptSecretCRC = true
+	if _, err := d.Decapsulate(context.Background(), ct); err == nil || !strings.Contains(err.Error(), "CRC32C") {
+		t.Errorf("corrupt secret CRC: err = %v", err)
+	}
+	client.corruptSecretCRC, client.skipVerifyCRC = false, true
+	if _, err := d.Decapsulate(context.Background(), ct); err == nil || !strings.Contains(err.Error(), "not verified") {
+		t.Errorf("unverified ciphertext CRC: err = %v", err)
+	}
+	client.skipVerifyCRC, client.decapErr = false, errors.New("PermissionDenied: cloudkms.cryptoKeyVersions.useToDecapsulate")
+	if _, err := d.Decapsulate(context.Background(), ct); err == nil || !strings.Contains(err.Error(), "PermissionDenied") {
+		t.Errorf("API error: err = %v", err)
 	}
 }
