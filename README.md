@@ -161,7 +161,7 @@ Ensure no unencrypted secrets are committed:
 envisible check config.yaml
 ```
 
-`check --min-version v3` also reports every marker written in an older format, with its position, and fails while any remain. It reads only the version prefix, so it needs no key.
+`check --min-version v3` also reports every marker written in an older format, with its position, and fails while any remain. It reads only the version prefix, so it needs no key. Versions compare by number; v3 and v4 are both post-quantum, so `v3` is the threshold to use for either.
 
 ### Providing the private key
 
@@ -292,7 +292,7 @@ The value goes straight to the encryptor, so it never passes through the plainte
 
 ### `set` is not a sync primitive
 
-Encryption is randomized: a fresh ephemeral keypair and nonce per value in v1, a fresh data key and nonce in v2, a fresh KEM encapsulation per value in v3. **Re-encrypting an unchanged value always produces different ciphertext**, so re-running `set` always produces a diff even when nothing changed.
+Encryption is randomized: a fresh ephemeral keypair and nonce per value in v1, a fresh data key and nonce in v2, a fresh KEM encapsulation per value in v3 and v4. **Re-encrypting an unchanged value always produces different ciphertext**, so re-running `set` always produces a diff even when nothing changed.
 
 That matters more than it sounds. A noisy diff is a security regression in a tool whose central claim is that secret changes show up in code review. So, deliberately:
 
@@ -356,7 +356,7 @@ If the private key lives in `ENVISIBLE_KEY` or a secret store rather than `envis
 
 ## Cloud KMS-backed keys
 
-In Cloud KMS mode, the project's asymmetric private key lives in GCP KMS / AWS KMS / Azure Key Vault and never leaves it. Only the public key is downloaded into `envisible.pub` — the file is safe to commit. Decryption (`envisible run`, `envisible decrypt`, `envisible edit`) authenticates to the cloud at runtime using each SDK's default credential chain.
+In Cloud KMS mode, the project's asymmetric private key lives in GCP KMS / AWS KMS / Azure Key Vault and never leaves it. An RSA key writes `v2:` values (all three providers); an ML-KEM-768 key writes post-quantum `v4:` values (AWS and Google Cloud; see [Post-quantum KMS keys (v4)](#post-quantum-kms-keys-v4)). Only the public key is downloaded into `envisible.pub` — the file is safe to commit. Decryption (`envisible run`, `envisible decrypt`, `envisible edit`) authenticates to the cloud at runtime using each SDK's default credential chain.
 
 ### Wire format
 
@@ -369,6 +369,16 @@ ENC[v2:base64( RSA-OAEP-SHA256(data_key) || nonce || secretbox.Seal(plaintext, n
 For each value, envisible generates a random 32-byte data key, seals the payload locally with NaCl secretbox, and wraps the data key with the KMS public key via stdlib RSA-OAEP. **No network at encrypt time.** At decrypt time the wrapped data key is sent to KMS for unwrapping — one call per `ENC[...]` value, parallelized inside `envisible run`.
 
 Plaintexts are unbounded in size (PEM keys, certificates, etc. — the envelope handles them).
+
+An ML-KEM key writes `v4:` instead: [HPKE](https://www.rfc-editor.org/rfc/rfc9180.html) with the private key in KMS. Encryption is still local, with only the public key.
+
+```
+ENC[v4:base64( enc || hpke.Seal(pub, plaintext) )]
+  KEM   ML-KEM-768 (HPKE KEM 0x0041), decapsulated by the KMS   enc = 1,088 bytes
+  KDF   HKDF-SHA256
+  AEAD  ChaCha20-Poly1305                                       tag = 16 bytes
+  info  "envisible v4"
+```
 
 ### Choosing a setup path
 
@@ -443,6 +453,60 @@ envisible kms init --provider azure \
 
 Auth: `DefaultAzureCredential` — `az login` for local dev, managed identity on Azure compute, env vars (`AZURE_CLIENT_ID`/`AZURE_TENANT_ID`/`AZURE_CLIENT_SECRET`) for service principals. Required permissions: `keys/get` to read the public key during init, `keys/decrypt` at runtime.
 
+### Post-quantum KMS keys (v4)
+
+An ML-KEM-768 key in AWS KMS or Google Cloud KMS makes new values `v4:`, which a quantum computer can't open from the committed ciphertext the way it could `v2:`'s RSA-wrapped keys. Like v2, writing a value needs only `envisible.pub`, and opening one is a KMS call.
+
+**It is pure ML-KEM, not the hybrid that local v3 keys use.** Neither cloud can run ML-KEM-768 + X25519 in a form Go's standard library can drive: AWS KMS has no X25519, and Google's X-Wing keys decapsulate as one opaque operation. So v4 rests on ML-KEM alone, the algorithm NIST standardized in FIPS 203, with the private key in the cloud KMS.
+
+| | AWS KMS | Google Cloud KMS |
+|---|---|---|
+| Key | `ML_KEM_768`, usage `ENCAPSULATE_DECAPSULATE` | `ml-kem-768`, purpose `key-encapsulation` |
+| Where the private key lives | FIPS 140-3 Level 3 HSM | **Software only** (no HSM option) |
+| Status | Generally available | **Preview** |
+| Permission to init | `kms:GetPublicKey` | `roles/cloudkms.publicKeyViewer` |
+| Permission to decrypt | `kms:Decapsulate` | `roles/cloudkms.decapsulator` |
+
+**Google's KEM support is in Preview.** The stored values are standard FIPS 203 ciphertext created on your side, so an API change before GA would be fixed in an envisible release and wouldn't affect them. If a Preview key stops working altogether, though, its values can only be recovered by rotating those secrets. Teams that can't accept that can stay on v2 with Google until GA.
+
+New project:
+
+```bash
+# AWS: provision and register in one step
+envisible kms create --provider aws --algorithm ml-kem-768 --alias my-app
+
+# Google Cloud: the key ring must already exist
+envisible kms create --provider gcp --algorithm ml-kem-768 \
+    --project MY-PROJECT --location us --keyring my-app --name my-key
+
+# Or register a key you made elsewhere (Terraform, console): kms init detects ML-KEM
+envisible kms init --provider gcp \
+    --resource projects/MY-PROJECT/locations/us/keyRings/my-app/cryptoKeys/my-key/cryptoKeyVersions/1
+```
+
+Moving a v2 project to v4:
+
+```bash
+# 0. Upgrade every reader first: releases before v4 cannot open v4 values.
+# 1. Add the ML-KEM key. The current v2 key is kept in envisible.pub as
+#    "previous", so every v2 value still decrypts. No ciphertext changes.
+envisible kms init --add --provider aws --resource arn:aws:kms:us-east-1:123456789012:key/<ML-KEM-KEY-ID>
+#    (or: envisible kms create --add --provider aws --algorithm ml-kem-768)
+# 2. Rotate secrets on their normal schedule; each one set from now on is v4.
+secret-store get api-token | envisible set .env API_TOKEN -
+# 3. Track what is left. Needs no key; fails while any v2 value remains.
+#    (v3 is the post-quantum threshold: it passes v3 and v4 alike.)
+envisible check --min-version v3 .env
+```
+
+Without `--add`, `kms init` and `kms create` refuse to replace a v2 key with an ML-KEM key, and refuse to replace a v4 key at all, because either would leave values nothing can open. `kms create` decides that before provisioning, so a refused run leaves no stray key in your cloud account.
+
+Things that work differently from v2:
+
+- **One KMS call per value, every time.** Each value has its own encapsulation, so there is nothing to share between values the way v2 shares a call per unique wrapped key.
+- **`kms rotate` doesn't apply.** A v4 value has no separate data key to re-wrap, so moving to a new ML-KEM key means rotating secrets. The same holds after a compromise, for every format; see [Re-encrypting does not rotate a secret](#re-encrypting-does-not-rotate-a-secret).
+- **Older releases fail loudly.** A release before v4 rejects a version 4 `envisible.pub` (`unsupported public key file version 4`), and KMS decryption can't run without it.
+
 ### Rotation
 
 To rotate to a new key version (or a different key under the same provider):
@@ -467,14 +531,14 @@ Both of these are **key hygiene**: they're the right move when the old key is fi
 
 ### Notes & caveats
 
-- **`envisible.pub` is required at decrypt time in v2 mode.** It carries the KMS resource pointer. With a local key (v1 or v3), decrypt only needs `envisible.key` and `envisible.pub` is optional at runtime — that property changes when you switch to KMS. Commit `envisible.pub`.
-- **Mixed files work during transition.** If a project has both `envisible.pub` pointing at a KMS key (v2) and a leftover `envisible.key` (v1 and/or v3 lines), envisible builds a composite decryptor that opens every marker version it has a key for. New encrypts go to whichever format `envisible.pub` describes.
+- **`envisible.pub` is required at decrypt time in KMS mode (v2 and v4).** It carries the KMS resource pointer. With a local key (v1 or v3), decrypt only needs `envisible.key` and `envisible.pub` is optional at runtime — that property changes when you switch to KMS. Commit `envisible.pub`.
+- **Mixed files work during transition.** If a project has both `envisible.pub` pointing at a KMS key (v2 or v4, plus a kept v2 key) and a leftover `envisible.key` (v1 and/or v3 lines), envisible builds a composite decryptor that opens every marker version it has a key for. New encrypts go to whichever format `envisible.pub` describes.
 - **`envisible run` introduces a boot-time network dependency.** Each unique wrapped data key in the file costs one KMS `Decrypt` call. With dozens of secrets the SDK parallelizes these into a single round-trip's wall-time, but the dependency is real — provision IAM/credentials accordingly.
 - **Authenticated but not bound.** RSA-OAEP authenticates the data key under the KMS public key; NaCl secretbox authenticates the payload under the data key. The pairing between them isn't authenticated as a unit, so an attacker who can write to the file could swap whole envelopes between values and cause a downstream secretbox decrypt to fail. File integrity is git's job in this threat model; this is worth knowing but not a known attack path against a well-managed repo.
 
 ## Re-encrypting does not rotate a secret
 
-There is no `migrate` command, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break, and `v3:` doesn't. Here's why re-encrypting doesn't do what you want.
+There is no `migrate` command, and that's on purpose. Sooner or later you'll want to re-encrypt every value under a stronger key or a newer format, most likely because of post-quantum guidance: `v1:` (X25519) and `v2:` (RSA-2048) both wrap their keys with algorithms a large quantum computer can break, and `v3:` and `v4:` don't. Here's why re-encrypting doesn't do what you want.
 
 Envisible ciphertext is made to be committed. Once a value has been pushed, its ciphertext is in every clone, fork, CI cache and backup of the repo, and re-encrypting the file doesn't touch any of those copies. Anyone worried about the old encryption being broken later can simply keep the old ciphertext. That's "harvest now, decrypt later." **Re-encrypting changes who can read the file from now on. It never changes who can read what was already published.**
 
@@ -527,7 +591,7 @@ This installs a `.git/hooks/pre-commit` script that runs `envisible check` on st
 ## How it Works
 
 - **Markers**: `ENC[content]`, anywhere in any text file — a whole value, or a substring of one.
-- **Encryption**: replaces `ENC[content]` with `ENC[v3:base64_ciphertext]` (or `v1:` with a v1 keypair, `v2:` in Cloud KMS mode). Markers that already carry a `vN:` prefix are left alone, so `encrypt` is idempotent.
+- **Encryption**: replaces `ENC[content]` with `ENC[v3:base64_ciphertext]` (or `v1:` with a v1 keypair, `v2:` or `v4:` in Cloud KMS mode). Markers that already carry a `vN:` prefix are left alone, so `encrypt` is idempotent.
 - **Keys**:
   - **Public Key**: used for encryption. Can be shared and committed.
   - **Private Key**: used for decryption. Must be protected — see [Providing the private key](#providing-the-private-key).
@@ -537,7 +601,7 @@ This installs a `.git/hooks/pre-commit` script that runs `envisible check` on st
 
 One scanner parses markers for every command, so `check` predicts exactly what `encrypt` will do. It reads a marker in one of two modes, chosen by what follows `ENC[`.
 
-**Ciphertext mode** — the body begins with a version prefix (`v1:`, `v2:`, `v3:`). The body runs to the first `]` and **may never cross a newline**: a versioned inner is a prefix plus standard base64, an alphabet that contains no `[`, `]`, `\` or newline. A ciphertext marker with no `]` before the end of its line is reported as malformed rather than ignored.
+**Ciphertext mode** — the body begins with a version prefix (`v1:`, `v2:`, `v3:`, `v4:`). The body runs to the first `]` and **may never cross a newline**: a versioned inner is a prefix plus standard base64, an alphabet that contains no `[`, `]`, `\` or newline. A ciphertext marker with no `]` before the end of its line is reported as malformed rather than ignored.
 
 **Plaintext mode** — anything else. The body runs to the `]` that closes it, **tracking bracket depth**, so balanced brackets need no escaping at all:
 

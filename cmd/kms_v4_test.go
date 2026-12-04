@@ -128,7 +128,7 @@ func TestKMSV4EndToEnd(t *testing.T) {
 			if err != nil || stdout != "alpha beta" {
 				t.Errorf("run = %q, %v", stdout, err)
 			}
-			mustRun(t, "check", "--verify", "--min-version", "v4", ".env")
+			mustRun(t, "check", "--verify", "--min-version", "v3", ".env")
 		})
 	}
 }
@@ -189,9 +189,9 @@ func TestKMSInitAddMovesAV2ProjectToV4(t *testing.T) {
 		t.Fatalf("decrypt = %q, %v", out, err)
 	}
 	mustRun(t, "check", "--verify", ".env")
-	_, stderr, err = runRoot(t, "check", "--min-version", "v4", ".env")
-	if err == nil || !strings.Contains(stderr, ".env:1:5: v2 marker (minimum is v4)") {
-		t.Errorf("check --min-version v4: err = %v\n%s", err, stderr)
+	_, stderr, err = runRoot(t, "check", "--min-version", "v3", ".env")
+	if err == nil || !strings.Contains(stderr, ".env:1:5: v2 marker (minimum is v3)") {
+		t.Errorf("check --min-version v3: err = %v\n%s", err, stderr)
 	}
 
 	// Re-registering the same v4 key keeps the v2 key it carries.

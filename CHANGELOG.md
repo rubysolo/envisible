@@ -31,6 +31,13 @@ decrypts with every later one.
   store. Refused for KMS-backed projects.
 - **`check --min-version v3`** reports every marker in an older format with its position and
   fails while any remain, so CI can track a rotation. It needs no key.
+- **`v4:`, a post-quantum format for AWS KMS and Google Cloud KMS.** HPKE with ML-KEM-768,
+  whose private key stays in the KMS; writing a value still needs only `envisible.pub`, and
+  opening one is one KMS call. It is pure ML-KEM rather than v3's hybrid, because neither
+  cloud can run the hybrid in a form Go's standard library can drive. `kms init` detects an
+  ML-KEM key, `kms create --algorithm ml-kem-768` makes one, and `--add` moves a v2 project
+  over while keeping its v2 key for decryption. Google's KEM support is in Preview and
+  software-protected only; see "Post-quantum KMS keys (v4)" in the README.
 
 ### Changed
 
@@ -43,6 +50,12 @@ decrypts with every later one.
 - `keygen` ends `envisible.key` with a newline, so key files can be combined with `cat`. A
   line holding two keys run together is reported as such.
 - Building from source needs Go 1.26 (for `crypto/hpke`).
+- **`kms init` and `kms create` refuse to replace a key when that would strand values**: an
+  ML-KEM key over a v2 key without `--add`, or any other key over a v4 key. `envisible.pub`
+  is now written atomically.
+- `check --min-version` accepts `v4`. Versions compare by number, so `v3` remains the
+  threshold that passes every post-quantum format.
+- AWS KMS SDK v1.63.3 and Google Cloud KMS client v1.37.0, for the KEM APIs.
 - **`kms rotate` help and the README now say what rotation is for.** Re-wrapping under a new
   key retires a key that is still trustworthy. It does not protect ciphertext already in git
   history, so a leaked key or a weakened algorithm means rotating the secrets themselves. A new

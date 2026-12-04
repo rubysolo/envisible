@@ -48,6 +48,16 @@ Examples:
 			return fmt.Errorf("--resource is required")
 		}
 
+		// --add on a project without a v2 key can be refused before any
+		// cloud call; everything that depends on the fetched key is decided
+		// by planDescriptor.
+		if kmsAdd {
+			if old, err := existingKMSDescriptor(); err != nil {
+				return err
+			} else if old == nil || old.Version() != 2 {
+				return fmt.Errorf("--add keeps a v2 KMS key for decryption, but %s is not a v2 KMS key descriptor", pubKeyPath)
+			}
+		}
 		info, err := kms.BootstrapPublicKey(cmd.Context(), kind, kmsInitResource)
 		if err != nil {
 			return fmt.Errorf("failed to fetch public key: %w", err)

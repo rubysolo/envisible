@@ -165,7 +165,7 @@ func versionNumber(v string) int {
 }
 
 func init() {
-	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2, v3 or v4); needs no key")
+	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2, v3 or v4; v3 passes every post-quantum format); needs no key")
 	checkCmd.Flags().BoolVarP(&verify, "verify", "v", false, "Verify that values can be decrypted with the current key (hits KMS for v2)")
 	rootCmd.AddCommand(checkCmd)
 }
