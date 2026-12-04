@@ -3,6 +3,8 @@ package processor
 import (
 	"bytes"
 	"context"
+	stdcrypto "crypto"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -26,7 +28,7 @@ var versionPrefix = regexp.MustCompile(`^v\d+:`)
 var ErrSkip = errors.New("marker version not handled")
 
 // IsEncryptedInner reports whether the contents of an ENC[...] marker carry a
-// version prefix (e.g. "v1:", "v2:" or "v3:").
+// version prefix (e.g. "v1:", "v2:", "v3:" or "v4:").
 func IsEncryptedInner(inner string) bool {
 	return versionPrefix.MatchString(inner)
 }
@@ -70,6 +72,15 @@ func StructureCheck(inner string, v2WrappedSize int) error {
 		}
 		if len(data) < crypto.V3Overhead {
 			return fmt.Errorf("v3: ciphertext truncated (%d bytes, need at least %d)", len(data), crypto.V3Overhead)
+		}
+		return nil
+	case strings.HasPrefix(inner, "v4:"):
+		data, err := base64.StdEncoding.DecodeString(inner[3:])
+		if err != nil {
+			return fmt.Errorf("v4: base64 decode: %w", err)
+		}
+		if len(data) < crypto.V4Overhead {
+			return fmt.Errorf("v4: ciphertext truncated (%d bytes, need at least %d)", len(data), crypto.V4Overhead)
 		}
 		return nil
 	case versionPrefix.MatchString(inner):
@@ -138,6 +149,60 @@ func (d HPKEDecryptor) DecryptMarker(_ context.Context, inner string) ([]byte, e
 		return nil, fmt.Errorf("v3: base64 decode: %w", err)
 	}
 	return crypto.OpenV3(d.PrivateKey, blob)
+}
+
+// KEMEncryptor emits v4: markers: base64( enc || ciphertext ) from one HPKE
+// seal with ML-KEM-768 per value. Like v2 and v3 it needs only the public key,
+// so `set` works without KMS access.
+type KEMEncryptor struct{ PublicKey *mlkem.EncapsulationKey768 }
+
+func (e KEMEncryptor) EncryptValue(plaintext []byte) (string, error) {
+	blob, err := crypto.SealV4(e.PublicKey, plaintext)
+	if err != nil {
+		return "", err
+	}
+	return "v4:" + base64.StdEncoding.EncodeToString(blob), nil
+}
+
+// KEMDecapsulator is a remote ML-KEM decapsulation, normally a cloud KMS call
+// (kms.Decapsulator satisfies it).
+type KEMDecapsulator interface {
+	Decapsulate(ctx context.Context, ciphertext []byte) ([]byte, error)
+}
+
+// KEMDecryptor handles v4: markers. Each marker costs one KMS call: every
+// value carries its own encapsulation, so there is nothing to cache.
+type KEMDecryptor struct {
+	PublicKey *mlkem.EncapsulationKey768
+	KMS       KEMDecapsulator
+}
+
+func (d KEMDecryptor) DecryptMarker(ctx context.Context, inner string) ([]byte, error) {
+	if !strings.HasPrefix(inner, "v4:") {
+		return nil, ErrSkip
+	}
+	blob, err := base64.StdEncoding.DecodeString(inner[3:])
+	if err != nil {
+		return nil, fmt.Errorf("v4: base64 decode: %w", err)
+	}
+	return crypto.OpenV4(kmsDecapsulator{ctx: ctx, d: d}, blob)
+}
+
+// kmsDecapsulator adapts a KEMDecryptor to crypto.Decapsulator, which has no
+// context parameter, for the length of one DecryptMarker call.
+type kmsDecapsulator struct {
+	ctx context.Context
+	d   KEMDecryptor
+}
+
+func (k kmsDecapsulator) Encapsulator() stdcrypto.Encapsulator { return k.d.PublicKey }
+
+func (k kmsDecapsulator) Decapsulate(ct []byte) ([]byte, error) {
+	ss, err := k.d.KMS.Decapsulate(k.ctx, ct)
+	if err != nil {
+		return nil, &crypto.DecapsulateError{Err: err}
+	}
+	return ss, nil
 }
 
 // v2NonceLen is the secretbox nonce length in a v2 blob.
@@ -293,6 +358,7 @@ func Handles(dec Decryptor, version string) bool {
 func (NaclDecryptor) HandlesVersion(v string) bool      { return v == "v1" }
 func (*EnvelopeDecryptor) HandlesVersion(v string) bool { return v == "v2" }
 func (HPKEDecryptor) HandlesVersion(v string) bool      { return v == "v3" }
+func (KEMDecryptor) HandlesVersion(v string) bool       { return v == "v4" }
 
 func (c CompositeDecryptor) HandlesVersion(v string) bool {
 	for _, d := range c.Decryptors {

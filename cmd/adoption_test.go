@@ -221,8 +221,8 @@ func TestCheckMinVersionReportsV2Markers(t *testing.T) {
 func TestCheckMinVersionRejectsAnUnknownVersion(t *testing.T) {
 	t.Chdir(t.TempDir())
 	writeFile(t, "app.env", "K=1\n", 0o644)
-	for _, v := range []string{"3", "v4", "v0", "latest"} {
-		if _, _, err := runRoot(t, "check", "--min-version", v, "app.env"); err == nil || !strings.Contains(err.Error(), "use v1, v2 or v3") {
+	for _, v := range []string{"3", "v5", "v0", "latest"} {
+		if _, _, err := runRoot(t, "check", "--min-version", v, "app.env"); err == nil || !strings.Contains(err.Error(), "use v1, v2, v3 or v4") {
 			t.Errorf("--min-version %s: err = %v", v, err)
 		}
 	}

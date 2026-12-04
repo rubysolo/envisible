@@ -262,20 +262,21 @@ func TestKmsCreateMapsFlagsToProviderParams(t *testing.T) {
 			resource: "projects/the-project/locations/the-location/keyRings/the-keyring/cryptoKeys/the-name/cryptoKeyVersions/1",
 			want: capturedCreate{calls: 1, gcp: gcpkms.CreateKeyParams{
 				Project: "the-project", Location: "the-location", Keyring: "the-keyring", Name: "the-name",
+				Algorithm: kms.RSAOAEPSHA256_2048,
 			}},
 		},
 		"aws": {
 			kind:     kms.AWS,
 			args:     []string{"--provider", "aws", "--region", "the-region", "--alias", "the-alias"},
 			resource: "arn:aws:kms:the-region:123456789012:key/abcd-1234",
-			want:     capturedCreate{calls: 1, aws: awskms.CreateKeyParams{Region: "the-region", Alias: "the-alias"}},
+			want:     capturedCreate{calls: 1, aws: awskms.CreateKeyParams{Region: "the-region", Alias: "the-alias", Algorithm: kms.RSAOAEPSHA256_2048}},
 		},
 		"aws_no_flags": {
 			// Both AWS flags are optional; the provider package fills defaults.
 			kind:     kms.AWS,
 			args:     []string{"--provider", "aws"},
 			resource: "arn:aws:kms:us-east-1:123456789012:key/abcd-1234",
-			want:     capturedCreate{calls: 1},
+			want:     capturedCreate{calls: 1, aws: awskms.CreateKeyParams{Algorithm: kms.RSAOAEPSHA256_2048}},
 		},
 		"azure": {
 			kind:     kms.Azure,

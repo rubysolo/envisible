@@ -15,6 +15,7 @@ import (
 
 // loadEncryptor returns an Encryptor backed by the configured public-key file.
 // The file decides the format every new value is written in:
+//   - v4 (JSON descriptor, ML-KEM key in a cloud KMS) → KEMEncryptor
 //   - v3 (JSON descriptor, version 3)            → HPKEEncryptor
 //   - v2 (JSON descriptor pointing at a cloud KMS) → EnvelopeEncryptor
 //   - v1 (legacy base64 NaCl public key)          → NaclEncryptor
@@ -35,6 +36,9 @@ func loadEncryptor() (processor.Encryptor, error) {
 		return nil, fmt.Errorf("failed to load public key: %w", err)
 	}
 	if info != nil {
+		if info.Version() == 4 {
+			return processor.KEMEncryptor{PublicKey: info.KEMKey}, nil
+		}
 		return processor.NewEnvelopeEncryptor(kms.NewRSAWrapper(info.PubKey)), nil
 	}
 	return processor.NaclEncryptor{PublicKey: *key}, nil
@@ -46,7 +50,8 @@ func loadEncryptor() (processor.Encryptor, error) {
 // resolveKeySources, or the file at privKeyPath) holds one key per line: a
 // bare v1 key, a "v3:" key, or both while a project's secrets are rotated
 // from one to the other. A KMS descriptor in envisible.pub adds the v2
-// envelope decryptor. Each decryptor skips markers of other versions, so a
+// envelope decryptor, or the v4 ML-KEM decryptor (and the envelope decryptor
+// of a previous v2 key it keeps). Each decryptor skips markers of other versions, so a
 // mixed file reaches the right key for every marker with no trial decryption.
 //
 // Reading the private key file is best-effort: a project that is fully on KMS
@@ -80,11 +85,11 @@ func loadDecryptor(ctx context.Context) (processor.Decryptor, error) {
 			return nil, fmt.Errorf("failed to load public key: %w", err)
 		}
 		if info != nil {
-			unwrapper, err := kms.OpenUnwrapper(ctx, info)
+			kmsDecryptors, err := openKMSDecryptors(ctx, info)
 			if err != nil {
-				return nil, fmt.Errorf("failed to open KMS unwrapper: %w", err)
+				return nil, err
 			}
-			decryptors = append(decryptors, processor.NewEnvelopeDecryptor(unwrapper, info.PubKey.Size()))
+			decryptors = append(decryptors, kmsDecryptors...)
 		}
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("failed to load public key: %w", err)
@@ -98,6 +103,32 @@ func loadDecryptor(ctx context.Context) (processor.Decryptor, error) {
 	default:
 		return processor.CompositeDecryptor{Decryptors: decryptors}, nil
 	}
+}
+
+// openKMSDecryptors opens the decryptors a KMS descriptor provides: v2's
+// envelope decryptor, or v4's ML-KEM decryptor plus, when the project moved
+// from v2, the envelope decryptor of its previous key.
+func openKMSDecryptors(ctx context.Context, info *kms.PublicKeyInfo) ([]processor.Decryptor, error) {
+	if info.Version() == 2 {
+		unwrapper, err := kms.OpenUnwrapper(ctx, info)
+		if err != nil {
+			return nil, fmt.Errorf("failed to open KMS unwrapper: %w", err)
+		}
+		return []processor.Decryptor{processor.NewEnvelopeDecryptor(unwrapper, info.PubKey.Size())}, nil
+	}
+	decap, err := kms.OpenDecapsulator(ctx, info)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open KMS decapsulator: %w", err)
+	}
+	out := []processor.Decryptor{processor.KEMDecryptor{PublicKey: info.KEMKey, KMS: decap}}
+	if info.Previous != nil {
+		prev, err := openKMSDecryptors(ctx, info.Previous)
+		if err != nil {
+			return nil, fmt.Errorf("previous key: %w", err)
+		}
+		out = append(out, prev...)
+	}
+	return out, nil
 }
 
 // readPrivateKeyText returns the private key text from ENVISIBLE_KEY or the

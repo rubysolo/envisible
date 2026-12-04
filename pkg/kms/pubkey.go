@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
@@ -14,19 +15,24 @@ import (
 	"github.com/rubysolo/envisible/pkg/crypto"
 )
 
-// pubkeyFile is the on-disk JSON shape for v2 (KMS-backed) public keys.
+// pubkeyFile is the on-disk JSON shape for KMS-backed public keys: v2 (RSA,
+// PEM public key) and v4 (ML-KEM-768, base64 of the raw FIPS 203 key). A v4
+// descriptor may carry the project's previous v2 descriptor, so v2 values
+// keep decrypting after a project moves to v4.
 type pubkeyFile struct {
-	Version   int    `json:"version"`
-	Provider  string `json:"provider"`
-	Resource  string `json:"resource"`
-	Algorithm string `json:"algorithm"`
-	PublicKey string `json:"public_key"`
+	Version   int         `json:"version"`
+	Provider  string      `json:"provider"`
+	Resource  string      `json:"resource"`
+	Algorithm string      `json:"algorithm"`
+	PublicKey string      `json:"public_key"`
+	Previous  *pubkeyFile `json:"previous,omitempty"`
 }
 
-// LoadPublicKey reads the file at path and returns either v2 KMS metadata or a
-// legacy v1 NaCl public key. Exactly one of the two non-error returns is non-nil:
+// LoadPublicKey reads the file at path and returns either KMS metadata (v2 or
+// v4) or a legacy v1 NaCl public key. Exactly one of the two non-error returns
+// is non-nil:
 //
-//	(info, nil, nil) — v2 KMS-backed (envisible.pub is a JSON descriptor)
+//	(info, nil, nil) — v2 or v4 KMS-backed (envisible.pub is a JSON descriptor)
 //	(nil, &key, nil) — v1 NaCl  (envisible.pub is base64 of a 32-byte key)
 //
 // The format is detected from the first non-whitespace byte: '{' selects JSON,
@@ -40,7 +46,7 @@ func LoadPublicKey(path string) (*PublicKeyInfo, *[32]byte, error) {
 
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) > 0 && trimmed[0] == '{' {
-		info, err := parseV2PublicKey(trimmed)
+		info, err := ParseDescriptor(trimmed)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -54,37 +60,129 @@ func LoadPublicKey(path string) (*PublicKeyInfo, *[32]byte, error) {
 	return nil, &key, nil
 }
 
-// WritePublicKey serializes info as the v2 JSON format and writes it to path.
+// WritePublicKey serializes info as a v2 or v4 JSON descriptor and writes it
+// to path.
 func WritePublicKey(path string, info *PublicKeyInfo) error {
-	if err := ValidateAlgorithm(info.Alg, info.PubKey); err != nil {
-		return err
-	}
-	pemStr, err := encodeRSAPublicKeyPEM(info.PubKey)
+	body, err := EncodeDescriptor(info)
 	if err != nil {
 		return err
 	}
-	body, err := json.MarshalIndent(pubkeyFile{
-		Version:   2,
-		Provider:  string(info.Kind),
-		Resource:  info.Resource,
-		Algorithm: string(info.Alg),
-		PublicKey: pemStr,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	body = append(body, '\n')
 	return os.WriteFile(path, body, 0644)
 }
 
-func parseV2PublicKey(data []byte) (*PublicKeyInfo, error) {
+// EncodeDescriptor renders info as the envisible.pub JSON descriptor.
+func EncodeDescriptor(info *PublicKeyInfo) ([]byte, error) {
+	f, err := descriptorFile(info)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(body, '\n'), nil
+}
+
+func descriptorFile(info *PublicKeyInfo) (*pubkeyFile, error) {
+	f := &pubkeyFile{
+		Provider:  string(info.Kind),
+		Resource:  info.Resource,
+		Algorithm: string(info.Alg),
+	}
+	switch info.Alg {
+	case MLKEM768:
+		if info.KEMKey == nil {
+			return nil, errors.New("kms: ML-KEM-768 descriptor has no public key")
+		}
+		f.Version = 4
+		f.PublicKey = base64.StdEncoding.EncodeToString(info.KEMKey.Bytes())
+		if info.Previous != nil {
+			if info.Previous.Version() != 2 || info.Previous.Previous != nil {
+				return nil, errors.New("kms: only a v2 descriptor can be kept as previous")
+			}
+			prev, err := descriptorFile(info.Previous)
+			if err != nil {
+				return nil, err
+			}
+			f.Previous = prev
+		}
+	default:
+		if info.Previous != nil {
+			return nil, errors.New("kms: only a v4 descriptor can keep a previous key")
+		}
+		if err := ValidateAlgorithm(info.Alg, info.PubKey); err != nil {
+			return nil, err
+		}
+		pemStr, err := encodeRSAPublicKeyPEM(info.PubKey)
+		if err != nil {
+			return nil, err
+		}
+		f.Version = 2
+		f.PublicKey = pemStr
+	}
+	return f, nil
+}
+
+// ParseDescriptor parses a v2 or v4 envisible.pub JSON descriptor.
+func ParseDescriptor(data []byte) (*PublicKeyInfo, error) {
 	var f pubkeyFile
 	if err := json.Unmarshal(data, &f); err != nil {
 		return nil, fmt.Errorf("kms: parse public key JSON: %w", err)
 	}
-	if f.Version != 2 {
+	return parseDescriptorFile(&f, true)
+}
+
+func parseDescriptorFile(f *pubkeyFile, top bool) (*PublicKeyInfo, error) {
+	switch f.Version {
+	case 2:
+		if f.Previous != nil {
+			return nil, errors.New("kms: a v2 public key file cannot have 'previous'")
+		}
+		return parseV2PublicKey(f)
+	case 4:
+		if !top {
+			return nil, errors.New("kms: 'previous' must be a v2 descriptor")
+		}
+		return parseV4PublicKey(f)
+	default:
+		if !top {
+			return nil, fmt.Errorf("kms: 'previous' must be a v2 descriptor, not version %d", f.Version)
+		}
 		return nil, fmt.Errorf("kms: unsupported public key file version %d", f.Version)
 	}
+}
+
+func parseV4PublicKey(f *pubkeyFile) (*PublicKeyInfo, error) {
+	kind, err := parseProviderKind(f.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(f.Resource) == "" {
+		return nil, errors.New("kms: public key file is missing 'resource'")
+	}
+	if Algorithm(f.Algorithm) != MLKEM768 {
+		return nil, fmt.Errorf("kms: unsupported algorithm %q for a version 4 key (want %q)", f.Algorithm, MLKEM768)
+	}
+	raw, err := base64.StdEncoding.DecodeString(f.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("kms: public_key: %w", err)
+	}
+	pub, err := crypto.ParseV4PublicKey(raw)
+	if err != nil {
+		return nil, fmt.Errorf("kms: %w", err)
+	}
+	info := &PublicKeyInfo{Kind: kind, Resource: f.Resource, Alg: MLKEM768, KEMKey: pub}
+	if f.Previous != nil {
+		prev, err := parseDescriptorFile(f.Previous, false)
+		if err != nil {
+			return nil, err
+		}
+		info.Previous = prev
+	}
+	return info, nil
+}
+
+func parseV2PublicKey(f *pubkeyFile) (*PublicKeyInfo, error) {
 	kind, err := parseProviderKind(f.Provider)
 	if err != nil {
 		return nil, err

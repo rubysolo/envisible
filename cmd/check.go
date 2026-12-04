@@ -59,7 +59,12 @@ the copy already in git history: rotate the credential, then write it with
 		// truncation, just less precisely.
 		v2WrappedSize := 256
 		if info, _, err := kms.LoadPublicKey(pubKeyPath); err == nil && info != nil {
-			v2WrappedSize = info.PubKey.Size()
+			if info.Version() == 4 {
+				info = info.Previous
+			}
+			if info != nil {
+				v2WrappedSize = info.PubKey.Size()
+			}
 		}
 
 		markers, defects := processor.Scan(content)
@@ -144,10 +149,10 @@ func parseMinVersion(s string) (int, error) {
 	if s == "" {
 		return 0, nil
 	}
-	if n := versionNumber(s); n >= 1 && n <= 3 {
+	if n := versionNumber(s); n >= 1 && n <= 4 {
 		return n, nil
 	}
-	return 0, fmt.Errorf("unknown --min-version %q: use v1, v2 or v3", s)
+	return 0, fmt.Errorf("unknown --min-version %q: use v1, v2, v3 or v4", s)
 }
 
 // versionNumber returns N for "vN", or 0.
@@ -160,7 +165,7 @@ func versionNumber(v string) int {
 }
 
 func init() {
-	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2 or v3); needs no key")
+	checkCmd.Flags().StringVar(&minVersion, "min-version", "", "also report markers in a format older than this (v1, v2, v3 or v4); needs no key")
 	checkCmd.Flags().BoolVarP(&verify, "verify", "v", false, "Verify that values can be decrypted with the current key (hits KMS for v2)")
 	rootCmd.AddCommand(checkCmd)
 }

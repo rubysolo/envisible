@@ -8,6 +8,8 @@ import (
 	cloudkms "cloud.google.com/go/kms/apiv1"
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	"github.com/googleapis/gax-go/v2"
+
+	"github.com/rubysolo/envisible/pkg/kms"
 )
 
 // CreateKeyParams holds the GCP-specific fields needed to provision a new key.
@@ -18,6 +20,10 @@ type CreateKeyParams struct {
 	Location string
 	Keyring  string
 	Name     string
+	// Algorithm is kms.RSAOAEPSHA256_2048 (the default, a v2 key) or
+	// kms.MLKEM768 (a v4 key; Cloud KMS offers it at the SOFTWARE protection
+	// level only, and in Preview).
+	Algorithm kms.Algorithm
 }
 
 // creatorClient is the slice of *cloudkms.KeyManagementClient that CreateKey uses.
@@ -60,13 +66,21 @@ func createKeyWithClient(ctx context.Context, client creatorClient, p CreateKeyP
 		return "", fmt.Errorf("gcp kms: --project, --location, --keyring, --name are all required")
 	}
 	parent := fmt.Sprintf("projects/%s/locations/%s/keyRings/%s", p.Project, p.Location, p.Keyring)
+	purpose, algorithm := kmspb.CryptoKey_ASYMMETRIC_DECRYPT, kmspb.CryptoKeyVersion_RSA_DECRYPT_OAEP_2048_SHA256
+	switch p.Algorithm {
+	case "", kms.RSAOAEPSHA256_2048:
+	case kms.MLKEM768:
+		purpose, algorithm = kmspb.CryptoKey_KEY_ENCAPSULATION, kmspb.CryptoKeyVersion_ML_KEM_768
+	default:
+		return "", fmt.Errorf("gcp kms: unsupported algorithm %q", p.Algorithm)
+	}
 	key, err := client.CreateCryptoKey(ctx, &kmspb.CreateCryptoKeyRequest{
 		Parent:      parent,
 		CryptoKeyId: p.Name,
 		CryptoKey: &kmspb.CryptoKey{
-			Purpose: kmspb.CryptoKey_ASYMMETRIC_DECRYPT,
+			Purpose: purpose,
 			VersionTemplate: &kmspb.CryptoKeyVersionTemplate{
-				Algorithm: kmspb.CryptoKeyVersion_RSA_DECRYPT_OAEP_2048_SHA256,
+				Algorithm: algorithm,
 			},
 		},
 	})

@@ -9,6 +9,8 @@ import (
 
 	"cloud.google.com/go/kms/apiv1/kmspb"
 	"github.com/googleapis/gax-go/v2"
+
+	"github.com/rubysolo/envisible/pkg/kms"
 )
 
 type fakeCreatorClient struct {
@@ -174,5 +176,20 @@ func TestCreateKeyPropagatesAPIError(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "PERMISSION_DENIED") {
 		t.Errorf("expected API error, got %v", err)
+	}
+}
+
+func TestCreateKeyMLKEM768(t *testing.T) {
+	client := &fakeCreatorClient{createResp: &kmspb.CryptoKey{
+		Primary: &kmspb.CryptoKeyVersion{Name: "projects/p/locations/us/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1", State: kmspb.CryptoKeyVersion_ENABLED},
+	}}
+	if _, err := createKeyWithClient(context.Background(), client, CreateKeyParams{
+		Project: "p", Location: "us", Keyring: "r", Name: "k", Algorithm: kms.MLKEM768,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	key := client.createReq.GetCryptoKey()
+	if key.GetPurpose() != kmspb.CryptoKey_KEY_ENCAPSULATION || key.GetVersionTemplate().GetAlgorithm() != kmspb.CryptoKeyVersion_ML_KEM_768 {
+		t.Errorf("CreateCryptoKey = %s / %s, want KEY_ENCAPSULATION / ML_KEM_768", key.GetPurpose(), key.GetVersionTemplate().GetAlgorithm())
 	}
 }
