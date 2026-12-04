@@ -506,6 +506,7 @@ func DecryptContentWithDefects(ctx context.Context, content []byte, dec Decrypto
 // decrypts to the same value.
 func decryptContent(ctx context.Context, content []byte, dec Decryptor, keepMarkers bool, originals Originals) ([]byte, []Defect, error) {
 	markers, defects := Scan(content)
+	dec = Prefetch(ctx, dec, markers)
 
 	var (
 		out     bytes.Buffer

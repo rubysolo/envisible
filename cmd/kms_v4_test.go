@@ -8,8 +8,10 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/rubysolo/envisible/pkg/kms"
 )
@@ -22,6 +24,41 @@ type fakeMLKEMKMS struct {
 	mlkem   map[string]*mlkem.DecapsulationKey768
 	decaps  atomic.Int32
 	failErr error
+
+	// barrier, when set, makes each Decapsulate wait until that many calls
+	// are in flight together, failing after a timeout: a command that opens
+	// markers one at a time can never get past it.
+	barrier  int
+	mu       sync.Mutex
+	inFlight int
+	released chan struct{}
+	failed   bool // after one timeout, every later call fails at once
+}
+
+func (f *fakeMLKEMKMS) wait() error {
+	f.mu.Lock()
+	if f.failed {
+		f.mu.Unlock()
+		return errors.New("KMS calls were made one at a time")
+	}
+	f.inFlight++
+	if f.inFlight >= f.barrier {
+		select {
+		case <-f.released:
+		default:
+			close(f.released)
+		}
+	}
+	f.mu.Unlock()
+	select {
+	case <-f.released:
+		return nil
+	case <-time.After(5 * time.Second):
+		f.mu.Lock()
+		f.failed = true
+		f.mu.Unlock()
+		return errors.New("KMS calls were made one at a time")
+	}
 }
 
 func (f *fakeMLKEMKMS) key(resource string) *mlkem.DecapsulationKey768 {
@@ -43,6 +80,11 @@ type fakeDecap struct {
 
 func (d fakeDecap) Decapsulate(_ context.Context, ct []byte) ([]byte, error) {
 	d.f.decaps.Add(1)
+	if d.f.barrier > 0 {
+		if err := d.f.wait(); err != nil {
+			return nil, err
+		}
+	}
 	if d.f.failErr != nil {
 		return nil, d.f.failErr
 	}
@@ -348,5 +390,32 @@ func TestKeygenAddOnAKMSProjectPointsAtKMSInitAdd(t *testing.T) {
 	_, _, err := runRoot(t, "keygen", "--add")
 	if err == nil || !strings.Contains(err.Error(), "kms init --add") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+// decrypt, run and check --verify open a KMS file's values concurrently, so
+// the wait is about one round trip rather than one per value.
+func TestKMSCommandsOpenValuesConcurrently(t *testing.T) {
+	t.Chdir(t.TempDir())
+	f := withFakeMLKEMProvider(t, kms.AWS)
+	mustRun(t, "kms", "init", "--provider", "aws", "--resource", awsMLKEMKey)
+	var env strings.Builder
+	for i := range 6 {
+		env.WriteString("K" + string(rune('A'+i)) + "=ENC[value]\n")
+	}
+	writeFile(t, ".env", env.String(), 0o644)
+	mustRun(t, "encrypt", "-i", ".env")
+
+	for _, args := range [][]string{
+		{"decrypt", "--strip", ".env"},
+		{"run", "-f", ".env", "--", "true"},
+		{"check", "--verify", ".env"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			f.barrier, f.inFlight, f.released, f.failed = 6, 0, make(chan struct{}), false
+			if _, _, err := runRoot(t, args...); err != nil {
+				t.Fatalf("%s: %v", args[0], err)
+			}
+		})
 	}
 }

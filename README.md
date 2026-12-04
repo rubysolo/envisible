@@ -366,7 +366,7 @@ Cloud-backed values use a `v2:` envelope marker:
 ENC[v2:base64( RSA-OAEP-SHA256(data_key) || nonce || secretbox.Seal(plaintext, nonce, data_key) )]
 ```
 
-For each value, envisible generates a random 32-byte data key, seals the payload locally with NaCl secretbox, and wraps the data key with the KMS public key via stdlib RSA-OAEP. **No network at encrypt time.** At decrypt time the wrapped data key is sent to KMS for unwrapping — one call per `ENC[...]` value, parallelized inside `envisible run`.
+For each value, envisible generates a random 32-byte data key, seals the payload locally with NaCl secretbox, and wraps the data key with the KMS public key via stdlib RSA-OAEP. **No network at encrypt time.** At decrypt time the wrapped data key is sent to KMS for unwrapping — one call per `ENC[...]` value. `decrypt`, `run`, `edit` and `check --verify` make up to 16 of these calls at once, so a file costs about one round trip per 16 values rather than one per value.
 
 Plaintexts are unbounded in size (PEM keys, certificates, etc. — the envelope handles them).
 
@@ -503,7 +503,7 @@ Without `--add`, `kms init` and `kms create` refuse to replace a v2 key with an 
 
 Things that work differently from v2:
 
-- **One KMS call per value, every time.** Each value has its own encapsulation, so there is nothing to share between values the way v2 shares a call per unique wrapped key.
+- **One KMS call per value, every time**, as with v2: each value has its own encapsulation. Up to 16 run at once.
 - **`kms rotate` doesn't apply.** A v4 value has no separate data key to re-wrap, so moving to a new ML-KEM key means rotating secrets. The same holds after a compromise, for every format; see [Re-encrypting does not rotate a secret](#re-encrypting-does-not-rotate-a-secret).
 - **Older releases fail loudly.** A release before v4 rejects a version 4 `envisible.pub` (`unsupported public key file version 4`), and KMS decryption can't run without it.
 
@@ -533,7 +533,7 @@ Both of these are **key hygiene**: they're the right move when the old key is fi
 
 - **`envisible.pub` is required at decrypt time in KMS mode (v2 and v4).** It carries the KMS resource pointer. With a local key (v1 or v3), decrypt only needs `envisible.key` and `envisible.pub` is optional at runtime — that property changes when you switch to KMS. Commit `envisible.pub`.
 - **Mixed files work during transition.** If a project has both `envisible.pub` pointing at a KMS key (v2 or v4, plus a kept v2 key) and a leftover `envisible.key` (v1 and/or v3 lines), envisible builds a composite decryptor that opens every marker version it has a key for. New encrypts go to whichever format `envisible.pub` describes.
-- **`envisible run` introduces a boot-time network dependency.** Each unique wrapped data key in the file costs one KMS `Decrypt` call. With dozens of secrets the SDK parallelizes these into a single round-trip's wall-time, but the dependency is real — provision IAM/credentials accordingly.
+- **`envisible run` introduces a boot-time network dependency.** Each value in the file costs one KMS call (`Decrypt` for v2, `Decapsulate` for v4; identical markers share one). envisible makes up to 16 at once, so startup waits about one round trip per 16 values, but the dependency is real — provision IAM/credentials accordingly.
 - **Authenticated but not bound.** RSA-OAEP authenticates the data key under the KMS public key; NaCl secretbox authenticates the payload under the data key. The pairing between them isn't authenticated as a unit, so an attacker who can write to the file could swap whole envelopes between values and cause a downstream secretbox decrypt to fail. File integrity is git's job in this threat model; this is worth knowing but not a known attack path against a well-managed repo.
 
 ## Re-encrypting does not rotate a secret

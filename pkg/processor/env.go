@@ -35,6 +35,7 @@ func ExtractEnv(ctx context.Context, content []byte, dec Decryptor) (map[string]
 // dropped in silence.
 func ExtractEnvWithDefects(ctx context.Context, content []byte, dec Decryptor) (map[string]string, []Defect, error) {
 	p, defects := newEnvParser(content, dec)
+	p.dec = Prefetch(ctx, p.dec, p.markers)
 
 	env, lineDefects, err := p.parse(ctx)
 	defects = append(defects, lineDefects...)

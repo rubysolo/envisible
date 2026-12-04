@@ -101,6 +101,16 @@ through the kept key. It is the KMS counterpart of plan 12's two-line key file.
   moves too.
 - `keygen --add` on a KMS descriptor points at `kms init --add`.
 
+### Concurrent KMS calls
+
+Review found that decryption had always been sequential (v2 included), despite the README
+saying otherwise, which matters more for v4, where every value is a KMS call.
+`processor.Prefetch` opens a file's well-formed markers concurrently, at most 16 at a time,
+deduplicating identical markers, and the existing loops read the results in file order, so
+output, error order and `ErrSkip` handling are unchanged. `decrypt`, `edit` (through
+`decryptContent`), `run` (`ExtractEnv`) and `check --verify` use it. Measured with a fake
+KMS at 100 ms per call: 20 values went from 2.02 s to 0.20 s.
+
 ## Testing
 
 - `pkg/crypto/v4_test.go`: round trip over edge plaintexts, sizes, randomization, the
@@ -111,6 +121,10 @@ through the kept key. It is the KMS counterpart of plan 12's two-line key file.
   → check, with KMS call counts), the v2 → v4 `--add` path, every refusal, `kms create`
   refusing before provisioning, `kms rotate` refusals.
 - Exemplar `pkg/processor/testdata/exemplar_v4.env`, from commit ad47b7a.
+- Concurrency regression tests: fakes that block until N calls are in flight together, so a
+  sequential path fails deterministically (in 5 s) rather than on timing. They cover
+  `DecryptContent`, `ExtractEnv`, the 16-call cap, file order, deduplication and error
+  reporting, and, at command level, `decrypt`, `run` and `check --verify`.
 - Mutation checks run during development: dropping `previous` on `--add`, skipping the
   pre-create check, hiding the KMS error, and ignoring `previous` in the decryptor each fail
   tests.

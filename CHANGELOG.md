@@ -63,6 +63,11 @@ decrypts with every later one.
 
 ### Fixed
 
+- **KMS calls are made concurrently.** `decrypt`, `run`, `edit` and `check --verify` opened
+  markers one after another, so a KMS-backed file took one network round trip per value; 20
+  values at 100 ms each took 2 s. They now make up to 16 calls at once (0.2 s for the same
+  file). Output order and error reporting are unchanged. The README had long claimed `run`
+  did this already; it didn't.
 - **`edit` no longer re-encrypts values you didn't change.** Every edit used to rewrite every
   ciphertext in the file, so the diff showed every secret as changed. Unchanged values now keep
   their exact ciphertext, and only added or changed values are encrypted. This also keeps a

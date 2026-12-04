@@ -79,6 +79,16 @@ the copy already in git history: rotate the credential, then write it with
 			if err != nil {
 				return fmt.Errorf("failed to load key for verification: %w", err)
 			}
+			// Open every well-formed marker concurrently; the loop below
+			// reads the results in file order. Malformed ones are reported
+			// without a KMS call, as before.
+			var wellFormed []processor.Marker
+			for _, m := range markers {
+				if m.Encrypted && processor.StructureCheck(m.Raw, v2WrappedSize) == nil {
+					wellFormed = append(wellFormed, m)
+				}
+			}
+			dec = processor.Prefetch(cmd.Context(), dec, wellFormed)
 		}
 
 		for _, m := range markers {
