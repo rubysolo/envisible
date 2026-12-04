@@ -65,6 +65,8 @@ secrets.*
 !/pkg/processor/testdata/exemplars.env
 !/pkg/processor/testdata/exemplar_v3.env
 !/pkg/processor/testdata/exemplar_v3.key
+!/pkg/processor/testdata/exemplar_v4.env
+!/pkg/processor/testdata/exemplar_v4.key
 
 # Misc
 # Ignore compiled Go packages (cache is not usually in repo, but keep this for safety)
